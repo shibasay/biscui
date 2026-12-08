@@ -27,7 +27,7 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                 ui.separator();
 
                 // Workflow dropdown (favorites pinned at top) + favorite controls
-                ui.label("Workflow:");
+                ui.label(format!("Workflow ({}):", app.available_workflows.len()));
                 let selected_label = match app.selected_workflow_path.as_deref() {
                     Some(p) => {
                         if app.favorite_workflows.contains(p) {
@@ -50,7 +50,8 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
 
                 let mut newly_selected: Option<String> = None;
                 egui::ComboBox::from_id_salt("toolbar_workflow_selector")
-                    .width(250.0)
+                    .width(260.0)
+                    .height(460.0)
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         if entries.is_empty() {

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Entry returned from ComfyUI `/userdata` listings.
+/// Entry returned from ComfyUI `/userdata` or `/v2/userdata` listings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowFileEntry {
     pub path: String,
@@ -12,26 +12,57 @@ pub struct WorkflowFileEntry {
     pub modified: Option<f64>,
 }
 
-/// Wrapper handling both plain-string paths and object entries returned by
-/// ComfyUI `/userdata` endpoints.
+/// Wrapper handling plain-string paths, `/userdata` full_info objects, and
+/// `/v2/userdata` structured file/directory entries.
 #[derive(Debug, Clone)]
 pub enum UserDataEntry {
     Path(String),
     Entry(WorkflowFileEntry),
+    Directory(String),
 }
 
 impl UserDataEntry {
-    /// Parse one raw JSON value from a `/userdata` listing.
+    /// Parse one raw JSON value from a `/userdata` or `/v2/userdata` listing.
     pub fn parse(value: &Value) -> Option<Self> {
         if let Some(s) = value.as_str() {
             return Some(Self::Path(s.to_string()));
         }
         if let Some(obj) = value.as_object() {
-            let path = obj.get("path").and_then(Value::as_str)?;
+            let entry_type = obj.get("type").and_then(Value::as_str);
+            let raw_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let raw_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+
+            // In `/v2/userdata`, `path` may be the parent folder or full relative path while `name` is the item name.
+            let combined = match (raw_path, raw_name) {
+                (Some(p), Some(n)) => {
+                    let p_norm = p.replace('\\', "/");
+                    let p_trim = p_norm.trim_end_matches('/');
+                    if p_trim == n || p_trim.ends_with(&format!("/{}", n)) {
+                        p_trim.to_string()
+                    } else if p_trim.is_empty() {
+                        n.to_string()
+                    } else {
+                        format!("{}/{}", p_trim, n)
+                    }
+                }
+                (Some(p), None) => p.replace('\\', "/"),
+                (None, Some(n)) => n.replace('\\', "/"),
+                (None, None) => return None,
+            };
+
+            if entry_type == Some("directory") {
+                return Some(Self::Directory(combined));
+            }
             let size = obj.get("size").and_then(Value::as_u64);
             let modified = obj.get("modified").and_then(Value::as_f64);
             return Some(Self::Entry(WorkflowFileEntry {
-                path: path.to_string(),
+                path: combined,
                 size,
                 modified,
             }));
@@ -44,6 +75,7 @@ impl UserDataEntry {
         match self {
             Self::Path(p) => p,
             Self::Entry(e) => &e.path,
+            Self::Directory(d) => d,
         }
     }
 }

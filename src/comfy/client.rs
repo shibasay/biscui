@@ -49,73 +49,150 @@ impl ComfyClient {
         ))
     }
 
-    /// Lists `.json` workflow entries under ComfyUI's `workflows` dir,
-    /// sorted ascending by path.
+    /// Lists `.json` workflow entries under ComfyUI's `workflows` directory
+    /// recursively, merging `/v2/userdata` (with recursive directory traversal)
+    /// and `/userdata` (`dir=workflows/` and `dir=workflows`) so nested folders
+    /// and newer ComfyUI wire formats are never missed.
     pub async fn list_workflows(&self) -> Result<Vec<WorkflowFileEntry>> {
-        let primary = format!(
-            "{}/userdata?dir=workflows&recurse=true&full_info=true",
-            self.base_url
-        );
-        let listing: Value = match self.http.get(&primary).send().await {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Value>()
-                .await
-                .context("/userdata full_info request failed")?,
-            _ => {
-                let fallback = format!(
-                    "{}/userdata?dir=workflows&recurse=true",
-                    self.base_url
-                );
-                let resp = self
-                    .http
-                    .get(&fallback)
-                    .send()
-                    .await
-                    .context("/userdata request failed")?;
-                let status = resp.status();
-                if !status.is_success() {
-                    return Err(anyhow!("failed to fetch workflow list: HTTP {}", status));
-                }
-                resp.json::<Value>()
-                    .await
-                    .context("/userdata parse failed")?
-            }
-        };
+        use std::collections::{BTreeMap, HashSet, VecDeque};
 
-        let mut entries: Vec<WorkflowFileEntry> = crate::comfy::types::parse_userdata_entries(&listing)
-            .into_iter()
-            .filter_map(|entry| match entry {
-                UserDataEntry::Path(p) => {
-                    if is_json_file(&p) {
-                        Some(WorkflowFileEntry {
-                            path: p,
-                            size: None,
-                            modified: None,
-                        })
-                    } else {
-                        None
+        let mut merged: BTreeMap<String, WorkflowFileEntry> = BTreeMap::new();
+        let mut any_endpoint_ok = false;
+
+        // 1) Try `/v2/userdata?path=workflows` recursively (handles nested directories).
+        let mut dir_queue: VecDeque<String> = VecDeque::new();
+        let mut visited_dirs: HashSet<String> = HashSet::new();
+        dir_queue.push_back(String::new());
+        visited_dirs.insert(String::new());
+
+        while let Some(rel_dir) = dir_queue.pop_front() {
+            if visited_dirs.len() > 200 {
+                break;
+            }
+            let api_path = if rel_dir.is_empty() {
+                "workflows".to_string()
+            } else {
+                format!("workflows/{}", rel_dir)
+            };
+            let url = format!(
+                "{}/v2/userdata?path={}",
+                self.base_url,
+                urlencoding::encode(&api_path)
+            );
+            let Ok(resp) = self.http.get(&url).send().await else {
+                break;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            let Ok(listing) = resp.json::<Value>().await else {
+                break;
+            };
+            any_endpoint_ok = true;
+            for entry in crate::comfy::types::parse_userdata_entries(&listing) {
+                match entry {
+                    UserDataEntry::Directory(d) => {
+                        let norm = normalize_workflow_rel_path(&d, &rel_dir);
+                        if !norm.is_empty() && visited_dirs.insert(norm.clone()) {
+                            dir_queue.push_back(norm);
+                        }
+                    }
+                    UserDataEntry::Path(p) => {
+                        let norm = normalize_workflow_rel_path(&p, &rel_dir);
+                        if is_json_file(&norm) {
+                            merged.entry(norm.clone()).or_insert(WorkflowFileEntry {
+                                path: norm,
+                                size: None,
+                                modified: None,
+                            });
+                        }
+                    }
+                    UserDataEntry::Entry(mut e) => {
+                        let norm = normalize_workflow_rel_path(&e.path, &rel_dir);
+                        if is_json_file(&norm) {
+                            e.path = norm.clone();
+                            merged.entry(norm).or_insert(e);
+                        }
                     }
                 }
-                UserDataEntry::Entry(e) => {
-                    if is_json_file(&e.path) {
-                        Some(e)
-                    } else {
-                        None
+            }
+        }
+
+        // 2) Also query `/userdata` (both `dir=workflows/` and `dir=workflows`,
+        //    with `recurse=true`) to support all ComfyUI versions and catch any
+        //    entries omitted by `/v2/userdata`.
+        let v1_urls = [
+            format!(
+                "{}/userdata?dir=workflows/&recurse=true&full_info=true",
+                self.base_url
+            ),
+            format!(
+                "{}/userdata?dir=workflows&recurse=true&full_info=true",
+                self.base_url
+            ),
+            format!("{}/userdata?dir=workflows/&recurse=true", self.base_url),
+            format!("{}/userdata?dir=workflows&recurse=true", self.base_url),
+        ];
+
+        for url in &v1_urls {
+            let Ok(resp) = self.http.get(url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(listing) = resp.json::<Value>().await else {
+                continue;
+            };
+            any_endpoint_ok = true;
+            let mut found_in_this = 0usize;
+            for entry in crate::comfy::types::parse_userdata_entries(&listing) {
+                match entry {
+                    UserDataEntry::Path(p) => {
+                        let norm = normalize_workflow_rel_path(&p, "");
+                        if is_json_file(&norm) {
+                            found_in_this += 1;
+                            merged.entry(norm.clone()).or_insert(WorkflowFileEntry {
+                                path: norm,
+                                size: None,
+                                modified: None,
+                            });
+                        }
                     }
+                    UserDataEntry::Entry(mut e) => {
+                        let norm = normalize_workflow_rel_path(&e.path, "");
+                        if is_json_file(&norm) {
+                            found_in_this += 1;
+                            e.path = norm.clone();
+                            merged.entry(norm).or_insert(e);
+                        }
+                    }
+                    UserDataEntry::Directory(_) => {}
                 }
-            })
-            .collect();
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(entries)
+            }
+            if found_in_this > 0 {
+                break;
+            }
+        }
+
+        if !any_endpoint_ok {
+            return Err(anyhow!(
+                "failed to fetch workflow list from /v2/userdata and /userdata"
+            ));
+        }
+
+        Ok(merged.into_values().collect())
     }
 
     /// Fetches a workflow JSON from `/userdata`, normalizing the path so it
     /// lives under `workflows/` and URL-encoding the full relative path.
     pub async fn get_workflow_json(&self, comfy_path: &str) -> Result<Value> {
-        let relative = if comfy_path.starts_with("workflows/") {
-            comfy_path.to_string()
+        let norm = comfy_path.replace('\\', "/");
+        let trimmed = norm.trim_start_matches('/');
+        let relative = if trimmed.starts_with("workflows/") {
+            trimmed.to_string()
         } else {
-            format!("workflows/{}", comfy_path)
+            format!("workflows/{}", trimmed)
         };
         let encoded = urlencoding::encode(&relative);
         let url = format!("{}/userdata/{}", self.base_url, encoded);
@@ -369,6 +446,28 @@ impl ComfyClient {
 
 fn is_json_file(path: &str) -> bool {
     path.to_lowercase().ends_with(".json")
+}
+
+/// Normalize a path returned by `/userdata` or `/v2/userdata` into a clean
+/// forward-slash path relative to `workflows/`.
+fn normalize_workflow_rel_path(raw: &str, current_rel_dir: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let trimmed = norm.trim_matches('/');
+    let without_root = trimmed
+        .strip_prefix("workflows/")
+        .unwrap_or(trimmed)
+        .trim_matches('/');
+    if current_rel_dir.is_empty() {
+        return without_root.to_string();
+    }
+    let dir_clean = current_rel_dir.trim_matches('/');
+    if without_root == dir_clean || without_root.starts_with(&format!("{}/", dir_clean)) {
+        without_root.to_string()
+    } else if without_root.is_empty() {
+        dir_clean.to_string()
+    } else {
+        format!("{}/{}", dir_clean, without_root)
+    }
 }
 
 /// Parses a ComfyUI WebSocket text frame into a [`ComfyWsEvent`].
@@ -739,5 +838,78 @@ mod tests {
             }
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn mock_server_v2_userdata_recursive_directories() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        if let Some(pos) = find_header_end(&buf) {
+                            let req = String::from_utf8_lossy(&buf[..pos]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let resp = match path {
+                                "/v2/userdata?path=workflows" => respond_line(
+                                    200,
+                                    "application/json",
+                                    br#"[
+                                        {"name":"root_a.json","path":"workflows/root_a.json","type":"file","size":10},
+                                        {"name":"video","path":"workflows","type":"directory"},
+                                        {"name":"image","path":"workflows/image","type":"directory"}
+                                    ]"#,
+                                ),
+                                "/v2/userdata?path=workflows%2Fvideo" => respond_line(
+                                    200,
+                                    "application/json",
+                                    br#"[
+                                        {"name":"h3_i2v.json","path":"workflows/video","type":"file","size":20},
+                                        {"name":"nested","path":"workflows/video/nested","type":"directory"}
+                                    ]"#,
+                                ),
+                                "/v2/userdata?path=workflows%2Fvideo%2Fnested" => respond_line(
+                                    200,
+                                    "application/json",
+                                    br#"[{"name":"deep_wan.json","path":"workflows/video/nested/deep_wan.json","type":"file","size":30}]"#,
+                                ),
+                                "/v2/userdata?path=workflows%2Fimage" => respond_line(
+                                    200,
+                                    "application/json",
+                                    br#"[{"name":"h3_img.json","path":"workflows/image/h3_img.json","type":"file","size":40}]"#,
+                                ),
+                                _ => respond_line(404, "text/plain", b"not found"),
+                            };
+                            let _ = stream.write_all(&resp).await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = ComfyClient::new(format!("http://{}", addr));
+        let list = client.list_workflows().await.expect("v2 list_workflows");
+        let paths: Vec<&str> = list.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "image/h3_img.json",
+                "root_a.json",
+                "video/h3_i2v.json",
+                "video/nested/deep_wan.json",
+            ]
+        );
     }
 }
