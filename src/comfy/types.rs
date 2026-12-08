@@ -1,1 +1,238 @@
-//! ComfyUI data types (to be implemented).
+//! Shared ComfyUI data types used by the HTTP/WebSocket client and converter.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// Entry returned from ComfyUI `/userdata` listings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowFileEntry {
+    pub path: String,
+    pub size: Option<u64>,
+    pub modified: Option<f64>,
+}
+
+/// Wrapper handling both plain-string paths and object entries returned by
+/// ComfyUI `/userdata` endpoints.
+#[derive(Debug, Clone)]
+pub enum UserDataEntry {
+    Path(String),
+    Entry(WorkflowFileEntry),
+}
+
+impl UserDataEntry {
+    /// Parse one raw JSON value from a `/userdata` listing.
+    pub fn parse(value: &Value) -> Option<Self> {
+        if let Some(s) = value.as_str() {
+            return Some(Self::Path(s.to_string()));
+        }
+        if let Some(obj) = value.as_object() {
+            let path = obj.get("path").and_then(Value::as_str)?;
+            let size = obj.get("size").and_then(Value::as_u64);
+            let modified = obj.get("modified").and_then(Value::as_f64);
+            return Some(Self::Entry(WorkflowFileEntry {
+                path: path.to_string(),
+                size,
+                modified,
+            }));
+        }
+        None
+    }
+
+    /// The workflow/file path regardless of wire format.
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Path(p) => p,
+            Self::Entry(e) => &e.path,
+        }
+    }
+}
+
+/// Parse a `/userdata` listing (array of entries) tolerating both wire shapes.
+pub fn parse_userdata_entries(value: &Value) -> Vec<UserDataEntry> {
+    match value {
+        Value::Array(arr) => arr.iter().filter_map(UserDataEntry::parse).collect(),
+        Value::Null => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
+/// Ordered input names as provided by `/object_info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InputOrder {
+    #[serde(default)]
+    pub required: Option<Vec<String>>,
+    #[serde(default)]
+    pub optional: Option<Vec<String>>,
+}
+
+/// Node definition as returned by ComfyUI `/object_info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeObjectInfo {
+    #[serde(default)]
+    pub input: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub input_order: Option<InputOrder>,
+    #[serde(default)]
+    pub output: Option<Vec<Value>>,
+    #[serde(default)]
+    pub output_name: Option<Vec<String>>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+use serde_json::Map;
+
+/// Parsed `/object_info` payload.
+pub type ObjectInfoMap = HashMap<String, NodeObjectInfo>;
+
+/// An image-input node discovered in a workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredImageNode {
+    pub node_id: String,
+    pub class_type: String,
+    pub title: String,
+    pub field_name: String,
+    pub current_filename: String,
+}
+
+/// A text/prompt-input node discovered in a workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPromptNode {
+    pub node_id: String,
+    pub class_type: String,
+    pub title: String,
+    pub field_name: String,
+    pub current_text: String,
+    pub suggested_role: crate::models::PromptSlotRole,
+}
+
+/// A seed-bearing node discovered in a workflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSeedNode {
+    pub node_id: String,
+    pub class_type: String,
+    pub title: String,
+    pub field_name: String,
+    pub current_seed: u64,
+}
+
+/// Summary of a parsed workflow (accepts both UI and API format JSON).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowInspection {
+    pub is_api_format: bool,
+    pub image_nodes: Vec<DiscoveredImageNode>,
+    pub prompt_nodes: Vec<DiscoveredPromptNode>,
+    pub seed_nodes: Vec<DiscoveredSeedNode>,
+    pub warnings: Vec<String>,
+}
+
+/// One output media item from ComfyUI `/history` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputMediaRef {
+    pub node_id: String,
+    pub filename: String,
+    pub subfolder: String,
+    pub folder_type: String,
+    pub format: Option<String>,
+    pub is_video: bool,
+}
+
+/// Parsed WebSocket events from ComfyUI.
+#[derive(Debug, Clone)]
+pub enum ComfyWsEvent {
+    Status { queue_remaining: usize },
+    ExecutionStart { prompt_id: String },
+    Executing { prompt_id: String, node: Option<String> },
+    Progress {
+        prompt_id: Option<String>,
+        node: Option<String>,
+        value: u64,
+        max: u64,
+    },
+    Executed {
+        prompt_id: String,
+        node: String,
+        outputs: Vec<OutputMediaRef>,
+    },
+    ExecutionError {
+        prompt_id: String,
+        node_id: Option<String>,
+        node_type: Option<String>,
+        exception_message: String,
+    },
+    ExecutionInterrupted { prompt_id: Option<String> },
+    BinaryPreview { bytes: Vec<u8> },
+}
+
+/// Response from ComfyUI `/prompt` submission.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptSubmitResponse {
+    pub prompt_id: String,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub node_errors: Option<Value>,
+}
+
+/// Detect a video media item from its filename or declared format.
+fn is_video_media(filename: &str, format: Option<&String>) -> bool {
+    let lower = filename.to_lowercase();
+    let ext_is_video = [".mp4", ".webm", ".mov", ".mkv", ".avi"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    if ext_is_video {
+        return true;
+    }
+    format.map(|f| f.starts_with("video/")).unwrap_or(false)
+}
+
+/// Extract media references from a ComfyUI `/history` outputs object
+/// (`{"<node_id>": {"images": [...], "gifs": [...], "videos": [...]}}`).
+pub fn extract_outputs_from_history_outputs(outputs_obj: &Value) -> Vec<OutputMediaRef> {
+    let mut refs = Vec::new();
+    let Some(obj) = outputs_obj.as_object() else {
+        return refs;
+    };
+    for (node_id, val) in obj {
+        let Some(node_obj) = val.as_object() else {
+            continue;
+        };
+        for key in ["images", "gifs", "videos"] {
+            let Some(items) = node_obj.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                let (filename, subfolder, folder_type, format) = match item {
+                    Value::String(s) => (s.clone(), String::new(), "output".into(), None),
+                    Value::Object(o) => (
+                        o.get("filename")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        o.get("subfolder")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        o.get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("output")
+                            .to_string(),
+                        o.get("format").and_then(Value::as_str).map(String::from),
+                    ),
+                    _ => continue,
+                };
+                let is_video = is_video_media(&filename, format.as_ref());
+                refs.push(OutputMediaRef {
+                    node_id: node_id.clone(),
+                    filename,
+                    subfolder,
+                    folder_type,
+                    format,
+                    is_video,
+                });
+            }
+        }
+    }
+    refs
+}
