@@ -48,7 +48,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 let mut zoom_req: Option<String> = None;
 
                 let slot_count = app.ref_image_slots.len();
-                let thumb_max_h = if slot_count == 1 { 200.0 } else { 140.0 };
+                let thumb_max_h: f32 = if slot_count == 1 { 200.0 } else { 140.0 };
 
                 for slot in &mut app.ref_image_slots {
                     egui::Frame::group(ui.style())
@@ -102,20 +102,120 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                 );
                             }
 
-                            // Image preview
-                            if slot.loading {
+                            // Compute filtered candidate list for prev/next navigation & dropdown
+                            let filter_q = slot.file_filter.trim().to_lowercase();
+                            let filtered_files: Vec<String> = if filter_q.is_empty() {
+                                slot.available_files.clone()
+                            } else {
+                                slot.available_files
+                                    .iter()
+                                    .filter(|f| f.to_lowercase().contains(&filter_q))
+                                    .cloned()
+                                    .collect()
+                            };
+                            let cur_pos = filtered_files.iter().position(|f| f == &slot.filename);
+                            let can_cycle = !filtered_files.is_empty()
+                                && (filtered_files.len() > 1 || cur_pos.is_none());
+
+                            // Image preview with left/right prev/next buttons
+                            let card_avail_w = ui.available_width().max(160.0);
+                            let nav_btn_w = 24.0_f32;
+                            let show_nav = !slot.available_files.is_empty();
+                            let center_w = if show_nav {
+                                (card_avail_w - nav_btn_w * 2.0 - 16.0).max(80.0)
+                            } else {
+                                card_avail_w
+                            };
+
+                            let mut preview_dims: Option<[usize; 2]> = None;
+
+                            ui.horizontal_centered(|ui| {
+                                if show_nav {
+                                    if ui
+                                        .add_enabled(
+                                            can_cycle,
+                                            egui::Button::new("◀")
+                                                .min_size(egui::vec2(nav_btn_w, 48.0)),
+                                        )
+                                        .on_hover_text("前の画像へ切替 (フィルタ対象内)")
+                                        .clicked()
+                                    {
+                                        let len = filtered_files.len();
+                                        let prev_idx = match cur_pos {
+                                            Some(i) => (i + len - 1) % len,
+                                            None => len - 1,
+                                        };
+                                        select_list_req = Some((
+                                            slot.node_id.clone(),
+                                            filtered_files[prev_idx].clone(),
+                                            slot.folder_type.clone(),
+                                        ));
+                                    }
+                                }
+
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(center_w, thumb_max_h.min(200.0)),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        if slot.loading {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label("画像を読み込み中...");
+                                            });
+                                        } else if let Some(tex) =
+                                            slot.player.update_and_texture(ctx)
+                                        {
+                                            preview_dims = Some(tex.size());
+                                            draw_fitted_texture(
+                                                ui,
+                                                tex,
+                                                egui::vec2(center_w, thumb_max_h),
+                                            );
+                                        } else if let Some(ref err) = slot.error {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(235, 110, 110),
+                                                format!("読込失敗: {}", err),
+                                            );
+                                        } else {
+                                            ui.weak("画像未設定");
+                                        }
+                                    },
+                                );
+
+                                if show_nav {
+                                    if ui
+                                        .add_enabled(
+                                            can_cycle,
+                                            egui::Button::new("▶")
+                                                .min_size(egui::vec2(nav_btn_w, 48.0)),
+                                        )
+                                        .on_hover_text("次の画像へ切替 (フィルタ対象内)")
+                                        .clicked()
+                                    {
+                                        let len = filtered_files.len();
+                                        let next_idx = match cur_pos {
+                                            Some(i) => (i + 1) % len,
+                                            None => 0,
+                                        };
+                                        select_list_req = Some((
+                                            slot.node_id.clone(),
+                                            filtered_files[next_idx].clone(),
+                                            slot.folder_type.clone(),
+                                        ));
+                                    }
+                                }
+                            });
+
+                            // Metadata & zoom row
+                            if let Some(size) = preview_dims {
                                 ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("画像を読み込み中...");
-                                });
-                            } else if let Some(tex) = slot.player.update_and_texture(ctx) {
-                                let avail_w = ui.available_width().max(120.0);
-                                let size = tex.size();
-                                draw_fitted_texture(ui, tex, egui::vec2(avail_w, thumb_max_h));
-                                ui.horizontal(|ui| {
+                                    let pos_str = match cur_pos {
+                                        Some(i) => format!("[{}/{}] ", i + 1, filtered_files.len()),
+                                        None => String::new(),
+                                    };
                                     ui.weak(format!(
-                                        "{}x{} [{}]",
-                                        size[0], size[1], slot.source_desc
+                                        "{}{}x{} [{}]",
+                                        pos_str, size[0], size[1], slot.source_desc
                                     ));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -126,20 +226,37 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                         },
                                     );
                                 });
-                            } else if let Some(ref err) = slot.error {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(235, 110, 110),
-                                    format!("読込失敗: {}", err),
-                                );
-                            } else {
-                                ui.weak("画像未設定");
                             }
 
-                            // ComfyUI candidate file selector dropdown (from `/object_info`)
+                            // Always-visible filter box + filtered candidate dropdown (from `/object_info`)
                             if !slot.available_files.is_empty() {
-                                let combo_w = ui.available_width().clamp(160.0, 420.0);
+                                let box_w = card_avail_w.clamp(160.0, 420.0);
+                                ui.horizontal(|ui| {
+                                    let count_text = if filter_q.is_empty() {
+                                        format!("{}件", filtered_files.len())
+                                    } else {
+                                        format!("{}/{}件", filtered_files.len(), slot.available_files.len())
+                                    };
+                                    let clear_w = if slot.file_filter.is_empty() { 0.0 } else { 24.0 };
+                                    let filter_w = (box_w - 68.0 - clear_w).max(90.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut slot.file_filter)
+                                            .hint_text("フィルタ (ファイル名絞り込み)...")
+                                            .desired_width(filter_w),
+                                    );
+                                    if !slot.file_filter.is_empty()
+                                        && ui
+                                            .small_button("×")
+                                            .on_hover_text("フィルタをクリア")
+                                            .clicked()
+                                    {
+                                        slot.file_filter.clear();
+                                    }
+                                    ui.weak(count_text);
+                                });
+
                                 let selected_display = if slot.filename.is_empty() {
-                                    format!("ファイルを選択 ({}件)", slot.available_files.len())
+                                    format!("ファイルを選択 ({}件)", filtered_files.len())
                                 } else {
                                     slot.filename.clone()
                                 };
@@ -147,32 +264,13 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     "ref_img_choices_{}",
                                     slot.node_id
                                 ))
-                                .width(combo_w)
+                                .width(box_w)
                                 .height(340.0)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .selected_text(selected_display)
                                 .show_ui(ui, |ui| {
-                                    ui.set_max_width(combo_w);
-                                    let filter_w = (combo_w - 44.0).max(120.0);
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut slot.file_filter)
-                                                .hint_text("ファイル名で絞り込み...")
-                                                .desired_width(filter_w),
-                                        );
-                                        if !slot.file_filter.is_empty()
-                                            && ui.small_button("×").clicked()
-                                        {
-                                            slot.file_filter.clear();
-                                        }
-                                    });
-                                    ui.separator();
-                                    let q = slot.file_filter.trim().to_lowercase();
+                                    ui.set_max_width(box_w);
                                     let mut shown = 0usize;
-                                    for cand in &slot.available_files {
-                                        if !q.is_empty() && !cand.to_lowercase().contains(&q) {
-                                            continue;
-                                        }
+                                    for cand in &filtered_files {
                                         let is_cur = slot.filename == *cand;
                                         if ui.selectable_label(is_cur, cand).clicked() {
                                             select_list_req = Some((
@@ -180,11 +278,10 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                                 cand.clone(),
                                                 slot.folder_type.clone(),
                                             ));
-                                            ui.memory_mut(|m| m.close_popup());
                                         }
                                         shown += 1;
                                         if shown >= 250 {
-                                            ui.weak("（250件超: 上の検索欄で絞り込んでください）");
+                                            ui.weak("（250件超: 上のフィルタ欄で絞り込んでください）");
                                             break;
                                         }
                                     }
