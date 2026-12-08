@@ -42,6 +42,16 @@ fn main() -> eframe::Result<()> {
             .with_title("BISCUI - Bridge & Ideation Studio for ComfyUI")
             .with_inner_size([1480.0, 900.0])
             .with_min_inner_size([1024.0, 640.0]),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+                eframe::egui_wgpu::WgpuSetupCreateNew {
+                    power_preference: eframe::wgpu::PowerPreference::from_env()
+                        .unwrap_or(eframe::wgpu::PowerPreference::LowPower),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
