@@ -148,13 +148,20 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                 ))
                                 .width(ui.available_width())
                                 .height(340.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .selected_text(selected_display)
                                 .show_ui(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut slot.file_filter)
-                                            .hint_text("ファイル名で絞り込み...")
-                                            .desired_width(ui.available_width()),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        let clear_w = if slot.file_filter.is_empty() { 0.0 } else { 26.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut slot.file_filter)
+                                                .hint_text("ファイル名で絞り込み...")
+                                                .desired_width((ui.available_width() - clear_w).max(80.0)),
+                                        );
+                                        if !slot.file_filter.is_empty() && ui.small_button("×").clicked() {
+                                            slot.file_filter.clear();
+                                        }
+                                    });
                                     ui.separator();
                                     let q = slot.file_filter.trim().to_lowercase();
                                     let mut shown = 0usize;
@@ -169,6 +176,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                                 cand.clone(),
                                                 slot.folder_type.clone(),
                                             ));
+                                            ui.memory_mut(|m| m.close_popup());
                                         }
                                         shown += 1;
                                         if shown >= 250 {
