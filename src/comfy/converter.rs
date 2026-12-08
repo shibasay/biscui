@@ -4,8 +4,8 @@
 //! Privacy rule: all tests use synthetic workflow JSON fixtures inline.
 
 use crate::comfy::types::{
-    DiscoveredImageNode, DiscoveredPromptNode, DiscoveredSeedNode, ObjectInfoMap,
-    WorkflowInspection,
+    DiscoveredImageNode, DiscoveredPromptNode, DiscoveredSeedNode, NodeConnectionRef,
+    ObjectInfoMap, WorkflowInspection, WorkflowNodeSummary,
 };
 use crate::models::{PromptSlotRole, SeedMode};
 use anyhow::Result;
@@ -411,6 +411,210 @@ fn resolve_image_reference(
     (field_name, clean_path, folder_type)
 }
 
+/// Extract dropdown choices for a combo widget field from `/object_info`
+/// (supports both legacy V1 `[["a.png", ...], {...}]` and V3 `["COMBO", {"options": [...]}]`).
+pub fn extract_combo_options(
+    object_info: Option<&ObjectInfoMap>,
+    class_type: &str,
+    field_name: &str,
+) -> Vec<String> {
+    let Some(oi) = object_info else {
+        return Vec::new();
+    };
+    let Some(info) = oi.get(class_type) else {
+        return Vec::new();
+    };
+    let Some(spec) = lookup_input_spec(info, field_name) else {
+        return Vec::new();
+    };
+    let Some(arr) = spec.as_array() else {
+        return Vec::new();
+    };
+    if let Some(choices) = arr.first().and_then(Value::as_array) {
+        return choices
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+    }
+    if arr.first().and_then(Value::as_str) == Some("COMBO") {
+        if let Some(opts) = arr
+            .get(1)
+            .and_then(|cfg| cfg.get("options"))
+            .and_then(Value::as_array)
+        {
+            return opts
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn node_id_sort_key(id: &str) -> (u8, u64, String) {
+    match id.parse::<u64>() {
+        Ok(n) => (0, n, id.to_string()),
+        Err(_) => (1, 0, id.to_string()),
+    }
+}
+
+/// Build downstream connection maps (per source node) and a topologically ordered
+/// list of active workflow nodes from an API-format node map.
+fn build_connections_and_summaries(
+    api_map: &Map<String, Value>,
+    title_by_id: &HashMap<String, String>,
+    image_ids: &HashSet<String>,
+    prompt_ids: &HashSet<String>,
+) -> (HashMap<String, Vec<NodeConnectionRef>>, Vec<WorkflowNodeSummary>) {
+    let mut downstream_by_src: HashMap<String, Vec<NodeConnectionRef>> = HashMap::new();
+    let mut upstream_by_dst: HashMap<String, Vec<String>> = HashMap::new();
+    let mut in_degree: HashMap<String, usize> = HashMap::new();
+
+    for id in api_map.keys() {
+        in_degree.entry(id.clone()).or_insert(0);
+    }
+
+    for (target_id, node_val) in api_map {
+        let target_class = node_val
+            .get("class_type")
+            .and_then(Value::as_str)
+            .unwrap_or("Node");
+        let target_title = title_by_id
+            .get(target_id)
+            .cloned()
+            .unwrap_or_else(|| target_class.to_string());
+        let Some(inputs) = node_val.get("inputs").and_then(Value::as_object) else {
+            continue;
+        };
+        let mut seen_upstreams: HashSet<String> = HashSet::new();
+        for (input_name, input_val) in inputs {
+            let Some(arr) = input_val.as_array() else {
+                continue;
+            };
+            if arr.len() < 2 {
+                continue;
+            }
+            let Some(src_id) = arr[0]
+                .as_str()
+                .map(String::from)
+                .or_else(|| arr[0].as_u64().map(|n| n.to_string()))
+            else {
+                continue;
+            };
+            if !api_map.contains_key(&src_id) {
+                continue;
+            }
+            downstream_by_src
+                .entry(src_id.clone())
+                .or_default()
+                .push(NodeConnectionRef {
+                    target_node_id: target_id.clone(),
+                    target_title: target_title.clone(),
+                    target_input_name: input_name.clone(),
+                });
+            if seen_upstreams.insert(src_id.clone()) {
+                upstream_by_dst
+                    .entry(target_id.clone())
+                    .or_default()
+                    .push(src_id);
+                *in_degree.entry(target_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Sort downstream edges deterministically by target node id then input name.
+    for edges in downstream_by_src.values_mut() {
+        edges.sort_by(|a, b| {
+            node_id_sort_key(&a.target_node_id)
+                .cmp(&node_id_sort_key(&b.target_node_id))
+                .then_with(|| a.target_input_name.cmp(&b.target_input_name))
+        });
+    }
+    for ups in upstream_by_dst.values_mut() {
+        ups.sort_by(|a, b| node_id_sort_key(a).cmp(&node_id_sort_key(b)));
+    }
+
+    // Kahn's topological sort (upstream -> downstream), tie-broken by numeric node id.
+    let mut ready: Vec<String> = in_degree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ready.sort_by(|a, b| node_id_sort_key(a).cmp(&node_id_sort_key(b)));
+
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(api_map.len());
+    let mut visited: HashSet<String> = HashSet::new();
+
+    while !ready.is_empty() {
+        let cur = ready.remove(0);
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        ordered_ids.push(cur.clone());
+        if let Some(edges) = downstream_by_src.get(&cur) {
+            let mut next_targets: Vec<String> = edges
+                .iter()
+                .map(|e| e.target_node_id.clone())
+                .collect();
+            next_targets.sort();
+            next_targets.dedup();
+            for tgt in next_targets {
+                if let Some(deg) = in_degree.get_mut(&tgt) {
+                    if *deg > 0 {
+                        *deg -= 1;
+                    }
+                    if *deg == 0 && !visited.contains(&tgt) {
+                        ready.push(tgt);
+                    }
+                }
+            }
+            ready.sort_by(|a, b| node_id_sort_key(a).cmp(&node_id_sort_key(b)));
+        }
+    }
+
+    // Append any remaining nodes (in case of cycles).
+    let mut remaining: Vec<String> = api_map
+        .keys()
+        .filter(|id| !visited.contains(*id))
+        .cloned()
+        .collect();
+    remaining.sort_by(|a, b| node_id_sort_key(a).cmp(&node_id_sort_key(b)));
+    ordered_ids.extend(remaining);
+
+    let summaries = ordered_ids
+        .into_iter()
+        .filter_map(|id| {
+            let node_val = api_map.get(&id)?;
+            let class_type = node_val
+                .get("class_type")
+                .and_then(Value::as_str)
+                .unwrap_or("Node")
+                .to_string();
+            let title = title_by_id
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| class_type.clone());
+            Some(WorkflowNodeSummary {
+                is_image_node: image_ids.contains(&id),
+                is_prompt_node: prompt_ids.contains(&id),
+                upstream_node_ids: upstream_by_dst.get(&id).cloned().unwrap_or_default(),
+                downstream: downstream_by_src.get(&id).cloned().unwrap_or_default(),
+                node_id: id,
+                class_type,
+                title,
+            })
+        })
+        .collect();
+
+    (downstream_by_src, summaries)
+}
+
 /// Inspect a workflow (either LiteGraph UI format or ComfyUI API format).
 pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -> WorkflowInspection {
     let mut inspection = WorkflowInspection {
@@ -418,6 +622,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
         image_nodes: Vec::new(),
         prompt_nodes: Vec::new(),
         seed_nodes: Vec::new(),
+        node_summaries: Vec::new(),
         warnings: Vec::new(),
     };
 
@@ -429,6 +634,10 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
             .map(|(v, _)| v);
         let api_map = converted_api.as_ref().and_then(Value::as_object);
 
+        let mut title_by_id: HashMap<String, String> = HashMap::new();
+        let mut image_ids: HashSet<String> = HashSet::new();
+        let mut prompt_ids: HashSet<String> = HashSet::new();
+
         // UI (LiteGraph) format.
         for node in nodes {
             let Some(class_type) = node.get("type").and_then(Value::as_str) else {
@@ -438,8 +647,9 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 ));
                 continue;
             };
-            // Skip muted nodes (mode == 2).
-            if node.get("mode").and_then(Value::as_i64) == Some(2) {
+            // Skip muted (2) or bypassed (4) nodes from active discovery.
+            let mode = node.get("mode").and_then(Value::as_i64).unwrap_or(0);
+            if mode == 2 || mode == 4 {
                 continue;
             }
             let id = node
@@ -447,6 +657,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "?".to_string());
             let title = node_title(class_type, node.get("title"));
+            title_by_id.insert(id.clone(), title.clone());
             let widgets = widgets_values_of(node);
             let connected = input_names_of(node);
 
@@ -471,6 +682,8 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     object_info,
                     class_type,
                 );
+                let available_files = extract_combo_options(object_info, class_type, &field_name);
+                image_ids.insert(id.clone());
                 inspection.image_nodes.push(DiscoveredImageNode {
                     node_id: id.clone(),
                     class_type: class_type.to_string(),
@@ -478,6 +691,8 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     field_name,
                     current_filename: filename,
                     folder_type,
+                    available_files,
+                    downstream_connections: Vec::new(),
                 });
             }
 
@@ -501,6 +716,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     .unwrap_or("")
                     .to_string();
                 let role = infer_prompt_role(&title, &connected);
+                prompt_ids.insert(id.clone());
                 inspection.prompt_nodes.push(DiscoveredPromptNode {
                     node_id: id.clone(),
                     class_type: class_type.to_string(),
@@ -508,6 +724,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     field_name,
                     current_text: text,
                     suggested_role: role,
+                    downstream_connections: Vec::new(),
                 });
             }
 
@@ -530,11 +747,31 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 }
             }
         }
+
+        if let Some(amap) = api_map {
+            let (downstream_map, summaries) =
+                build_connections_and_summaries(amap, &title_by_id, &image_ids, &prompt_ids);
+            for img in &mut inspection.image_nodes {
+                if let Some(conns) = downstream_map.get(&img.node_id) {
+                    img.downstream_connections = conns.clone();
+                }
+            }
+            for p in &mut inspection.prompt_nodes {
+                if let Some(conns) = downstream_map.get(&p.node_id) {
+                    p.downstream_connections = conns.clone();
+                }
+            }
+            inspection.node_summaries = summaries;
+        }
         return inspection;
     }
 
     // API format: iterate the prompt map.
     if let Some(obj) = workflow.as_object() {
+        let mut title_by_id: HashMap<String, String> = HashMap::new();
+        let mut image_ids: HashSet<String> = HashSet::new();
+        let mut prompt_ids: HashSet<String> = HashSet::new();
+
         for (node_id, node) in obj {
             let Some(class_type) = node.get("class_type").and_then(Value::as_str) else {
                 continue;
@@ -550,6 +787,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 .and_then(Value::as_str)
                 .unwrap_or(class_type)
                 .to_string();
+            title_by_id.insert(node_id.clone(), title.clone());
 
             if is_image_input_class(class_type, object_info) {
                 let (field_name, filename, folder_type) = resolve_image_reference(
@@ -559,6 +797,8 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     object_info,
                     class_type,
                 );
+                let available_files = extract_combo_options(object_info, class_type, &field_name);
+                image_ids.insert(node_id.clone());
                 inspection.image_nodes.push(DiscoveredImageNode {
                     node_id: node_id.clone(),
                     class_type: class_type.to_string(),
@@ -566,6 +806,8 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     field_name,
                     current_filename: filename,
                     folder_type,
+                    available_files,
+                    downstream_connections: Vec::new(),
                 });
             }
 
@@ -595,6 +837,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     .unwrap_or("")
                     .to_string();
                 let role = infer_prompt_role(&title, &connected);
+                prompt_ids.insert(node_id.clone());
                 inspection.prompt_nodes.push(DiscoveredPromptNode {
                     node_id: node_id.clone(),
                     class_type: class_type.to_string(),
@@ -602,6 +845,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                     field_name,
                     current_text: text,
                     suggested_role: role,
+                    downstream_connections: Vec::new(),
                 });
             }
 
@@ -617,6 +861,20 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 }
             }
         }
+
+        let (downstream_map, summaries) =
+            build_connections_and_summaries(obj, &title_by_id, &image_ids, &prompt_ids);
+        for img in &mut inspection.image_nodes {
+            if let Some(conns) = downstream_map.get(&img.node_id) {
+                img.downstream_connections = conns.clone();
+            }
+        }
+        for p in &mut inspection.prompt_nodes {
+            if let Some(conns) = downstream_map.get(&p.node_id) {
+                p.downstream_connections = conns.clone();
+            }
+        }
+        inspection.node_summaries = summaries;
     }
 
     inspection
@@ -1351,6 +1609,34 @@ pub fn apply_overrides_to_api_prompt(
     Ok(api)
 }
 
+/// Apply image filename overrides (`"{node_id}:{field_name}" -> filename`) to an API prompt.
+pub fn apply_image_overrides_to_api_prompt(
+    api_prompt: &Value,
+    image_overrides: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let mut api = api_prompt.clone();
+    let obj = api
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("API prompt is not a JSON object"))?;
+
+    for (key, filename) in image_overrides {
+        let (node_id, field) = match key.split_once(':') {
+            Some((n, f)) => (n, f),
+            None => (key.as_str(), "image"),
+        };
+        let Some(inputs) = obj
+            .get_mut(node_id)
+            .and_then(Value::as_object_mut)
+            .and_then(|n| n.get_mut("inputs"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        inputs.insert(field.to_string(), Value::String(filename.clone()));
+    }
+    Ok(api)
+}
+
 const PROMPT_OVERRIDE_FIELDS: &[&str] = &["text", "prompt", "string", "value"];
 
 #[cfg(test)]
@@ -1961,5 +2247,61 @@ mod tests {
         assert_eq!(inputs["thinking"], json!(false));
         assert_eq!(inputs["use_default_template"], json!(true));
         assert_eq!(inputs["mtp"], json!("auto"));
+    }
+
+    #[test]
+    fn inspect_traces_image_downstream_ports_through_reroute_and_extracts_file_choices() {
+        let oi_json = json!({
+            "LoadImage": {
+                "input": { "required": { "image": [["img_a.png", "img_b.png"], {"image_upload": true}] } },
+                "input_order": { "required": ["image"] }
+            },
+            "ImageBlendEdit": {
+                "input": {
+                    "required": {
+                        "image1": ["IMAGE"],
+                        "image2": ["IMAGE"]
+                    }
+                },
+                "input_order": { "required": ["image1", "image2"] }
+            }
+        });
+        let oi: ObjectInfoMap = serde_json::from_value(oi_json).unwrap();
+        let ui = json!({
+            "nodes": [
+                {"id": 1, "type": "LoadImage", "title": "Ref 1", "widgets_values": ["img_a.png", "image"]},
+                {"id": 2, "type": "LoadImage", "title": "Ref 2", "widgets_values": ["img_b.png", "image"]},
+                {"id": 3, "type": "Reroute", "inputs": [{"name": "", "type": "IMAGE", "link": 10}]},
+                {
+                    "id": 15,
+                    "type": "ImageBlendEdit",
+                    "title": "Edit Target",
+                    "inputs": [
+                        {"name": "image1", "type": "IMAGE", "link": 11},
+                        {"name": "image2", "type": "IMAGE", "link": 12}
+                    ]
+                }
+            ],
+            "links": [
+                [10, 1, 0, 3, 0, "IMAGE"],
+                [11, 3, 0, 15, 0, "IMAGE"],
+                [12, 2, 0, 15, 1, "IMAGE"]
+            ]
+        });
+
+        let insp = inspect_workflow(&ui, Some(&oi));
+        assert_eq!(insp.image_nodes.len(), 2);
+        assert_eq!(insp.image_nodes[0].available_files, vec!["img_a.png", "img_b.png"]);
+        assert_eq!(insp.image_nodes[0].downstream_connections.len(), 1);
+        assert_eq!(insp.image_nodes[0].downstream_connections[0].target_node_id, "15");
+        assert_eq!(insp.image_nodes[0].downstream_connections[0].target_input_name, "image1");
+        assert_eq!(insp.image_nodes[1].downstream_connections.len(), 1);
+        assert_eq!(insp.image_nodes[1].downstream_connections[0].target_input_name, "image2");
+
+        // Topological summaries: nodes 1 and 2 must appear before node 15.
+        let pos1 = insp.node_summaries.iter().position(|n| n.node_id == "1").unwrap();
+        let pos2 = insp.node_summaries.iter().position(|n| n.node_id == "2").unwrap();
+        let pos15 = insp.node_summaries.iter().position(|n| n.node_id == "15").unwrap();
+        assert!(pos1 < pos15 && pos2 < pos15);
     }
 }

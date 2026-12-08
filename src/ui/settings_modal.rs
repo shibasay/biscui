@@ -174,6 +174,27 @@ pub fn show_settings_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) 
 
                 ui.separator();
 
+                ui.heading("一時プレビューキャッシュ");
+                ui.weak(format!(
+                    "保存先: {}",
+                    ComfyPromptStudioApp::preview_cache_dir().display()
+                ));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "現在: {} 件 ({:.1} MB)",
+                        app.preview_cache_files,
+                        app.preview_cache_bytes as f64 / (1024.0 * 1024.0)
+                    ));
+                    if ui
+                        .add_enabled(app.preview_cache_files > 0, egui::Button::new("🗑 キャッシュを削除"))
+                        .clicked()
+                    {
+                        app.clear_preview_cache();
+                    }
+                });
+
+                ui.separator();
+
                 ui.horizontal(|ui| {
                     if ui.button("保存").clicked() {
                         should_save = true;

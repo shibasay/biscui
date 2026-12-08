@@ -118,6 +118,26 @@ use serde_json::Map;
 /// Parsed `/object_info` payload.
 pub type ObjectInfoMap = HashMap<String, NodeObjectInfo>;
 
+/// Reference to a downstream node input connected from a node's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeConnectionRef {
+    pub target_node_id: String,
+    pub target_title: String,
+    pub target_input_name: String,
+}
+
+/// Summary of an active node in a workflow (sorted roughly upstream -> downstream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowNodeSummary {
+    pub node_id: String,
+    pub class_type: String,
+    pub title: String,
+    pub is_image_node: bool,
+    pub is_prompt_node: bool,
+    pub upstream_node_ids: Vec<String>,
+    pub downstream: Vec<NodeConnectionRef>,
+}
+
 /// An image-input node discovered in a workflow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredImageNode {
@@ -129,6 +149,10 @@ pub struct DiscoveredImageNode {
     pub current_filename: String,
     /// ComfyUI folder type when relative (`"input"`, `"output"`, `"temp"`).
     pub folder_type: String,
+    /// Available file choices reported by `/object_info` for this node's image widget.
+    pub available_files: Vec<String>,
+    /// Downstream nodes & input slot names this image node connects into (e.g. `image1`, `image2`).
+    pub downstream_connections: Vec<NodeConnectionRef>,
 }
 
 /// A text/prompt-input node discovered in a workflow.
@@ -140,6 +164,7 @@ pub struct DiscoveredPromptNode {
     pub field_name: String,
     pub current_text: String,
     pub suggested_role: crate::models::PromptSlotRole,
+    pub downstream_connections: Vec<NodeConnectionRef>,
 }
 
 /// A seed-bearing node discovered in a workflow.
@@ -159,6 +184,7 @@ pub struct WorkflowInspection {
     pub image_nodes: Vec<DiscoveredImageNode>,
     pub prompt_nodes: Vec<DiscoveredPromptNode>,
     pub seed_nodes: Vec<DiscoveredSeedNode>,
+    pub node_summaries: Vec<WorkflowNodeSummary>,
     pub warnings: Vec<String>,
 }
 

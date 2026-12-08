@@ -6,9 +6,13 @@ use eframe::egui;
 use tokio::sync::{mpsc, watch};
 
 use crate::comfy::client::ComfyClient;
-use crate::comfy::converter::{apply_overrides_to_api_prompt, convert_ui_to_api, inspect_workflow};
+use crate::comfy::converter::{
+    apply_image_overrides_to_api_prompt, apply_overrides_to_api_prompt, convert_ui_to_api,
+    inspect_workflow,
+};
 use crate::comfy::types::{
-    ComfyWsEvent, ObjectInfoMap, OutputMediaRef, WorkflowFileEntry, WorkflowInspection,
+    ComfyWsEvent, NodeConnectionRef, ObjectInfoMap, OutputMediaRef, WorkflowFileEntry,
+    WorkflowInspection,
 };
 use crate::db::{default_db_path, AppDb};
 use crate::llm::client::{LlmChatRequest, LlmClient, LlmImageAttachment, LlmStreamEvent};
@@ -68,8 +72,13 @@ pub struct RefImageSlot {
     pub node_id: String,
     pub title: String,
     pub class_type: String,
+    pub field_name: String,
     pub filename: String,
     pub folder_type: String,
+    pub available_files: Vec<String>,
+    pub file_filter: String,
+    pub downstream_connections: Vec<NodeConnectionRef>,
+    pub selected_from_comfy_list: bool,
     pub source_desc: String,
     pub player: SingleMediaPlayer,
     pub raw: Option<(String, Vec<u8>)>,
@@ -83,16 +92,24 @@ impl RefImageSlot {
         node_id: String,
         title: String,
         class_type: String,
+        field_name: String,
         filename: String,
         folder_type: String,
+        available_files: Vec<String>,
+        downstream_connections: Vec<NodeConnectionRef>,
     ) -> Self {
         let tex_name = format!("ref_image_node_{}", node_id);
         Self {
             node_id,
             title,
             class_type,
+            field_name,
             filename,
             folder_type,
+            available_files,
+            file_filter: String::new(),
+            downstream_connections,
+            selected_from_comfy_list: false,
             source_desc: String::new(),
             player: SingleMediaPlayer::new(tex_name),
             raw: None,
@@ -175,6 +192,9 @@ pub struct ComfyPromptStudioApp {
     // Multiple reference image nodes (LoadImage / LoadImageFromPath / etc.)
     pub ref_image_slots: Vec<RefImageSlot>,
     pub zoomed_ref_node_id: Option<String>,
+    pub pinned_graph_node_id: Option<String>,
+    pub preview_cache_files: usize,
+    pub preview_cache_bytes: u64,
 
     // Saved prompts (SQLite) state
     pub saved_prompts: Vec<SavedPrompt>,
@@ -255,6 +275,9 @@ impl ComfyPromptStudioApp {
             current_prompt_values: BTreeMap::new(),
             ref_image_slots: Vec::new(),
             zoomed_ref_node_id: None,
+            pinned_graph_node_id: None,
+            preview_cache_files: 0,
+            preview_cache_bytes: 0,
             saved_prompts: Vec::new(),
             prompt_search_query: String::new(),
             prompt_favorites_only: false,
@@ -291,6 +314,71 @@ impl ComfyPromptStudioApp {
         ProjectDirs::from("com", "comfyui", "ComfyUIPromptStudio")
             .map(|d| d.cache_dir().join("preview"))
             .unwrap_or_else(|| std::env::temp_dir().join("comfyui_prompt_studio_preview"))
+    }
+
+    pub fn refresh_preview_cache_stats(&mut self) {
+        let dir = Self::preview_cache_dir();
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    count += 1;
+                    if let Ok(meta) = entry.metadata() {
+                        bytes += meta.len();
+                    }
+                }
+            }
+        }
+        self.preview_cache_files = count;
+        self.preview_cache_bytes = bytes;
+    }
+
+    pub fn clear_preview_cache(&mut self) {
+        let dir = Self::preview_cache_dir();
+        let mut removed = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        self.result_player.clear();
+        self.last_output_filename = None;
+        self.refresh_preview_cache_stats();
+        self.set_info(format!("プレビューキャッシュを {} 件削除しました。", removed));
+    }
+
+    pub fn remove_target_prompt_node(&mut self, node_id: &str, field_name: &str) {
+        let mut removed = false;
+        if let Some(ref mut wf) = self.current_workflow {
+            let before = wf.target_prompt_nodes.len();
+            wf.target_prompt_nodes
+                .retain(|t| !(t.node_id == node_id && t.field_name == field_name));
+            removed = wf.target_prompt_nodes.len() != before;
+        }
+        if removed {
+            let key = prompt_slot_key(node_id, field_name);
+            self.current_prompt_values.remove(&key);
+            self.persist_current_workflow();
+            self.set_info(format!("プロンプト欄 (Node {}.{}) を外しました。", node_id, field_name));
+        }
+    }
+
+    pub fn select_ref_image_from_list(
+        &mut self,
+        node_id: String,
+        filename: String,
+        folder_type: String,
+        ctx: &egui::Context,
+    ) {
+        if let Some(slot) = self.ref_image_slots.iter_mut().find(|s| s.node_id == node_id) {
+            slot.selected_from_comfy_list = true;
+        }
+        self.load_reference_image_slot(node_id, filename, folder_type, ctx);
     }
 
     pub fn set_info(&mut self, msg: impl Into<String>) {
@@ -944,7 +1032,7 @@ impl ComfyPromptStudioApp {
             return;
         };
 
-        let final_api_prompt = match apply_overrides_to_api_prompt(
+        let mut final_api_prompt = match apply_overrides_to_api_prompt(
             &base_api_prompt,
             &self.current_prompt_values,
             wf.seed_mode,
@@ -956,6 +1044,24 @@ impl ComfyPromptStudioApp {
                 return;
             }
         };
+
+        // Also inject any reference image selected from ComfyUI's dropdown list in this app.
+        let mut image_overrides = BTreeMap::new();
+        for slot in &self.ref_image_slots {
+            if slot.selected_from_comfy_list && !slot.filename.trim().is_empty() {
+                let key = prompt_slot_key(&slot.node_id, &slot.field_name);
+                image_overrides.insert(key, slot.filename.trim().to_string());
+            }
+        }
+        if !image_overrides.is_empty() {
+            match apply_image_overrides_to_api_prompt(&final_api_prompt, &image_overrides) {
+                Ok(v) => final_api_prompt = v,
+                Err(e) => {
+                    self.set_error(format!("参照画像の上書き反映に失敗: {}", e));
+                    return;
+                }
+            }
+        }
 
         self.ensure_ws_connected(ctx);
         self.execution_running = true;
@@ -1148,7 +1254,17 @@ impl ComfyPromptStudioApp {
                 .await
             {
                 Ok(bytes) => {
-                    let cache_path = Self::preview_cache_dir().join(&item.filename);
+                    let cache_dir = Self::preview_cache_dir();
+                    // Keep preview cache lean (single latest item): remove older cached files before saving new one.
+                    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_file() {
+                                let _ = std::fs::remove_file(&p);
+                            }
+                        }
+                    }
+                    let cache_path = cache_dir.join(&item.filename);
                     let label = item.filename.clone();
                     let filename = item.filename.clone();
                     let is_video = item.is_video;
@@ -1224,14 +1340,18 @@ impl ComfyPromptStudioApp {
                     // Populate ALL discovered image-input nodes and kick off parallel loading.
                     self.ref_image_slots.clear();
                     self.zoomed_ref_node_id = None;
+                    self.pinned_graph_node_id = None;
                     let mut to_load: Vec<(String, String, String)> = Vec::new();
                     for img_node in &inspection.image_nodes {
                         self.ref_image_slots.push(RefImageSlot::new(
                             img_node.node_id.clone(),
                             img_node.title.clone(),
                             img_node.class_type.clone(),
+                            img_node.field_name.clone(),
                             img_node.current_filename.clone(),
                             img_node.folder_type.clone(),
+                            img_node.available_files.clone(),
+                            img_node.downstream_connections.clone(),
                         ));
                         if !img_node.current_filename.trim().is_empty() {
                             to_load.push((
@@ -1481,6 +1601,7 @@ impl ComfyPromptStudioApp {
                     self.execution_status = format!("完了: {}", filename);
                     self.last_output_filename = Some(filename.clone());
                     self.result_player.set_media(media);
+                    self.refresh_preview_cache_stats();
                     self.set_info(format!("結果プレビューを更新しました: {}", filename));
                 }
                 AppEvent::OutputMediaError(e) => {
@@ -1500,6 +1621,7 @@ impl eframe::App for ComfyPromptStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initial_refresh_done {
             self.initial_refresh_done = true;
+            self.refresh_preview_cache_stats();
             self.refresh_comfy(ctx);
         }
 

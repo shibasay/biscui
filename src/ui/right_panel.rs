@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use eframe::egui;
 
 use crate::app::{prompt_slot_key, ComfyPromptStudioApp};
@@ -5,13 +7,37 @@ use crate::media::{open_in_explorer, open_with_system_viewer};
 use crate::models::SeedMode;
 use crate::ui::draw_fitted_texture;
 
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: &mut egui::Ui) {
-    // Top half: Prompt editors, Seed, Save to DB, Run/Interrupt
-    // Bottom half: Single latest result preview (image / animated / video)
     let total_h = ui.available_height();
     let editor_max_h = (total_h * 0.48).max(200.0);
 
     ui.heading("プロンプト編集 & ComfyUI 実行");
+
+    // Collect currently active node IDs in the loaded workflow to warn about stale slots.
+    let active_node_ids: HashSet<String> = app
+        .current_inspection
+        .as_ref()
+        .map(|insp| {
+            insp.node_summaries
+                .iter()
+                .map(|n| n.node_id.clone())
+                .chain(insp.prompt_nodes.iter().map(|p| p.node_id.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_inspection = app.current_inspection.is_some();
+
+    let mut remove_slot_req: Option<(String, String)> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("right_prompt_editors_scroll")
@@ -25,14 +51,32 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
                 .unwrap_or_default();
 
             if slots.is_empty() {
-                ui.weak("ワークフローを選択し、編集対象プロンプトノードを指定してください。");
+                ui.weak("ワークフローを選択し、左ペインの「対象ノード設定」から編集対象プロンプトノードを指定してください。");
             } else {
                 for slot in &slots {
                     let key = prompt_slot_key(&slot.node_id, &slot.field_name);
                     let entry = app.current_prompt_values.entry(key).or_default();
+                    let is_missing = has_inspection && !active_node_ids.contains(&slot.node_id);
+
                     ui.horizontal(|ui| {
                         ui.strong(format!("[{}] {}", slot.role.label(), slot.label));
                         ui.weak(format!(".{}", slot.field_name));
+                        if is_missing {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(235, 110, 110),
+                                "(ワークフロー内に未検出)",
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("このプロンプト入力ノードを右ペインから外します")
+                                .clicked()
+                            {
+                                remove_slot_req =
+                                    Some((slot.node_id.clone(), slot.field_name.clone()));
+                            }
+                        });
                     });
                     ui.add(
                         egui::TextEdit::multiline(entry)
@@ -44,6 +88,10 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
                 }
             }
         });
+
+    if let Some((nid, field)) = remove_slot_req {
+        app.remove_target_prompt_node(&nid, &field);
+    }
 
     // Seed & Save controls
     if let Some(ref mut wf) = app.current_workflow {
@@ -187,6 +235,20 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
             };
             ui.weak(format!("[{}] {}", kind, m.label));
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let cache_label = format!(
+                "🗑 キャッシュ削除 ({}件 / {})",
+                app.preview_cache_files,
+                format_bytes(app.preview_cache_bytes)
+            );
+            if ui
+                .add_enabled(app.preview_cache_files > 0, egui::Button::new(cache_label).small())
+                .on_hover_text("ホーム配下に保存された一時プレビューキャッシュを削除します")
+                .clicked()
+            {
+                app.clear_preview_cache();
+            }
+        });
     });
 
     let has_media = app.result_player.media().is_some();
@@ -194,7 +256,7 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
             ui.weak("ComfyUI を実行すると、最新の出力結果 1 件がここにプレビュー表示されます。");
-            ui.weak("（静止画・アニメーション画像・動画に対応）");
+            ui.weak("（静止画・アニメーション画像・動画に対応／古いキャッシュは自動整理）");
         });
         return;
     }
@@ -248,7 +310,7 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
     }
 
     // External viewer & folder shortcuts
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if let Some(ref p) = local_path {
             if ui
                 .small_button("既定ビューアで開く")
@@ -259,10 +321,7 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
                     app.set_error(e.to_string());
                 }
             }
-            if ui
-                .small_button("キャッシュフォルダを開く")
-                .clicked()
-            {
+            if ui.small_button("キャッシュフォルダを開く").clicked() {
                 if let Err(e) = open_in_explorer(p) {
                     app.set_error(e.to_string());
                 }

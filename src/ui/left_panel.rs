@@ -1,6 +1,9 @@
+use std::collections::{HashMap, HashSet};
+
 use eframe::egui;
 
 use crate::app::{prompt_slot_key, ComfyPromptStudioApp};
+use crate::comfy::types::WorkflowNodeSummary;
 use crate::models::{PromptSlotRole, TargetPromptNode};
 use crate::ui::draw_fitted_texture;
 
@@ -10,7 +13,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // ================================================================
-            // 1. Reference Images Preview (Supports multiple image-input nodes)
+            // 1. Reference Images Preview (Multiple nodes, connections, file list)
             // ================================================================
             ui.horizontal(|ui| {
                 ui.heading(format!("参照画像 ({})", app.ref_image_slots.len()));
@@ -40,27 +43,66 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 ui.weak("画像入力ノードなし（またはワークフロー未選択）");
             } else {
                 let mut reload_req: Option<(String, String, String)> = None;
+                let mut select_list_req: Option<(String, String, String)> = None;
                 let mut pick_file_req: Option<String> = None;
                 let mut zoom_req: Option<String> = None;
 
                 let slot_count = app.ref_image_slots.len();
-                let thumb_max_h = if slot_count == 1 { 210.0 } else { 150.0 };
+                let thumb_max_h = if slot_count == 1 { 200.0 } else { 140.0 };
 
                 for slot in &mut app.ref_image_slots {
                     egui::Frame::group(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.strong(format!("{} (Node {})", slot.title, slot.node_id));
+                                ui.strong(format!("{} (#{})", slot.title, slot.node_id));
+                                if slot.selected_from_comfy_list {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(130, 210, 160),
+                                        "[実行反映]",
+                                    )
+                                    .on_hover_text(
+                                        "このアプリで選択した画像を ComfyUI 実行時に上書き適用します",
+                                    );
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.checkbox(&mut slot.include_in_llm, "LLM送信")
-                                            .on_hover_text("中央ペインの Vision ON 時にこの画像を LLM へ添付します");
+                                            .on_hover_text(
+                                                "中央ペインの Vision ON 時にこの画像を LLM へ添付します",
+                                            );
                                     },
                                 );
                             });
 
+                            // Downstream connection ports (e.g. `→ ImageEdit (#15) . image1`)
+                            if !slot.downstream_connections.is_empty() {
+                                let conn_text = slot
+                                    .downstream_connections
+                                    .iter()
+                                    .map(|c| {
+                                        format!(
+                                            "{} (#{}) . {}",
+                                            c.target_title, c.target_node_id, c.target_input_name
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" / ");
+                                ui.label(
+                                    egui::RichText::new(format!("接続先: → {}", conn_text))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(120, 200, 245)),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("接続先: （未接続またはバイパス中）")
+                                        .small()
+                                        .color(egui::Color32::from_gray(145)),
+                                );
+                            }
+
+                            // Image preview
                             if slot.loading {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
@@ -90,10 +132,57 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     format!("読込失敗: {}", err),
                                 );
                             } else {
-                                ui.weak("画像未設定（下のパス入力またはファイル選択で直接参照できます）");
+                                ui.weak("画像未設定");
                             }
 
-                            // Path / filename bar + direct local file picker
+                            // ComfyUI candidate file selector dropdown (from `/object_info`)
+                            if !slot.available_files.is_empty() {
+                                let selected_display = if slot.filename.is_empty() {
+                                    format!("ファイルを選択 ({}件)", slot.available_files.len())
+                                } else {
+                                    slot.filename.clone()
+                                };
+                                egui::ComboBox::from_id_salt(format!(
+                                    "ref_img_choices_{}",
+                                    slot.node_id
+                                ))
+                                .width(ui.available_width())
+                                .height(340.0)
+                                .selected_text(selected_display)
+                                .show_ui(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut slot.file_filter)
+                                            .hint_text("ファイル名で絞り込み...")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                    ui.separator();
+                                    let q = slot.file_filter.trim().to_lowercase();
+                                    let mut shown = 0usize;
+                                    for cand in &slot.available_files {
+                                        if !q.is_empty() && !cand.to_lowercase().contains(&q) {
+                                            continue;
+                                        }
+                                        let is_cur = slot.filename == *cand;
+                                        if ui.selectable_label(is_cur, cand).clicked() {
+                                            select_list_req = Some((
+                                                slot.node_id.clone(),
+                                                cand.clone(),
+                                                slot.folder_type.clone(),
+                                            ));
+                                        }
+                                        shown += 1;
+                                        if shown >= 250 {
+                                            ui.weak("（250件超: 上の検索欄で絞り込んでください）");
+                                            break;
+                                        }
+                                    }
+                                    if shown == 0 {
+                                        ui.weak("一致するファイルがありません");
+                                    }
+                                });
+                            }
+
+                            // Manual path / filename bar + direct local file picker
                             ui.horizontal(|ui| {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut slot.filename)
@@ -118,7 +207,9 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                 }
                                 if ui
                                     .small_button("参照...")
-                                    .on_hover_text("ローカルPC上の画像ファイルを直接選んでプレビューします")
+                                    .on_hover_text(
+                                        "ローカルPC上の画像ファイルを直接選んでプレビューします",
+                                    )
                                     .clicked()
                                 {
                                     pick_file_req = Some(slot.node_id.clone());
@@ -128,6 +219,9 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                     ui.add_space(4.0);
                 }
 
+                if let Some((nid, fname, ftype)) = select_list_req {
+                    app.select_ref_image_from_list(nid, fname, ftype, ctx);
+                }
                 if let Some((nid, fname, ftype)) = reload_req {
                     app.load_reference_image_slot(nid, fname, ftype, ctx);
                 }
@@ -142,7 +236,28 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
             ui.separator();
 
             // ================================================================
-            // 2. Target Prompt Nodes & Fallback API JSON Configuration
+            // 2. Node Connection Map (Flow order + non-overlapping hover lines)
+            // ================================================================
+            let summaries = app
+                .current_inspection
+                .as_ref()
+                .map(|i| i.node_summaries.clone())
+                .unwrap_or_default();
+
+            egui::CollapsingHeader::new(format!("ノード接続マップ ({} ノード)", summaries.len()))
+                .default_open(false)
+                .show(ui, |ui| {
+                    if summaries.is_empty() {
+                        ui.weak("ワークフローを選択すると接続構造が表示されます。");
+                    } else {
+                        draw_node_connection_map(app, ui, &summaries);
+                    }
+                });
+
+            ui.separator();
+
+            // ================================================================
+            // 3. Target Prompt Nodes & Fallback API JSON Configuration
             // ================================================================
             egui::CollapsingHeader::new("対象ノード & API 変換設定")
                 .default_open(false)
@@ -171,7 +286,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
 
                             ui.horizontal(|ui| {
                                 let cb_label = format!(
-                                    "{} (Node {}.{})",
+                                    "{} (#{}.{})",
                                     candidate.title, candidate.node_id, candidate.field_name
                                 );
                                 if ui.checkbox(&mut enabled, cb_label).changed() {
@@ -230,6 +345,22 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     }
                                 }
                             });
+
+                            if !candidate.downstream_connections.is_empty() {
+                                let dests = candidate
+                                    .downstream_connections
+                                    .iter()
+                                    .map(|c| {
+                                        format!("#{} ({}).{}", c.target_node_id, c.target_title, c.target_input_name)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                ui.label(
+                                    egui::RichText::new(format!("    → {}", dests))
+                                        .small()
+                                        .color(egui::Color32::from_gray(155)),
+                                );
+                            }
                         }
 
                         if changed {
@@ -284,7 +415,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
             ui.separator();
 
             // ================================================================
-            // 3. Saved Prompts Library (SQLite per workflow)
+            // 4. Saved Prompts Library (SQLite per workflow)
             // ================================================================
             ui.heading("保存済みプロンプト (DB)");
             if app.current_workflow.is_none() {
@@ -394,4 +525,199 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 }
             }
         });
+}
+
+/// Renders a topologically sorted node list with a left connection gutter.
+/// To prevent spaghetti overlaps, lines are drawn ONLY for the hovered (or click-pinned)
+/// node: upstream incoming links in cyan, downstream outgoing links in amber, each on its own lane.
+fn draw_node_connection_map(
+    app: &mut ComfyPromptStudioApp,
+    ui: &mut egui::Ui,
+    summaries: &[WorkflowNodeSummary],
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.small("ホバーまたはクリック固定で接続線を表示（");
+        ui.colored_label(egui::Color32::from_rgb(90, 205, 225), "■上流");
+        ui.colored_label(egui::Color32::from_rgb(245, 175, 75), "■下流");
+        ui.small("）");
+        if app.pinned_graph_node_id.is_some() && ui.small_button("固定解除").clicked() {
+            app.pinned_graph_node_id = None;
+        }
+    });
+
+    let gutter_w = 28.0_f32;
+    let color_up = egui::Color32::from_rgb(90, 205, 225);
+    let color_down = egui::Color32::from_rgb(245, 175, 75);
+    let color_focus = egui::Color32::from_rgb(130, 170, 255);
+
+    // Precompute previous-frame focus to color related rows smoothly.
+    let active_focus = app.pinned_graph_node_id.clone();
+    let mut active_upstreams: HashSet<String> = HashSet::new();
+    let mut active_downstreams: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(ref fid) = active_focus {
+        if let Some(s) = summaries.iter().find(|n| &n.node_id == fid) {
+            for u in &s.upstream_node_ids {
+                active_upstreams.insert(u.clone());
+            }
+            for d in &s.downstream {
+                active_downstreams
+                    .entry(d.target_node_id.clone())
+                    .or_default()
+                    .push(d.target_input_name.clone());
+            }
+        }
+    }
+
+    let mut row_rects: HashMap<String, egui::Rect> = HashMap::new();
+    let mut hovered_id: Option<String> = None;
+    let mut clicked_id: Option<String> = None;
+
+    for node in summaries {
+        let is_focus = active_focus.as_deref() == Some(node.node_id.as_str());
+        let is_up = active_upstreams.contains(&node.node_id);
+        let down_ports = active_downstreams.get(&node.node_id);
+
+        let bg = if is_focus {
+            egui::Color32::from_rgba_unmultiplied(80, 120, 210, 55)
+        } else if is_up {
+            egui::Color32::from_rgba_unmultiplied(70, 185, 205, 35)
+        } else if down_ports.is_some() {
+            egui::Color32::from_rgba_unmultiplied(235, 165, 65, 35)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+
+        let row_resp = ui.horizontal(|ui| {
+            let (gutter_rect, _) =
+                ui.allocate_exact_size(egui::vec2(gutter_w, 20.0), egui::Sense::hover());
+            let mut card_resp = egui::Frame::NONE
+                .fill(bg)
+                .corner_radius(egui::CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width()).max(80.0));
+                    ui.horizontal(|ui| {
+                        let badge = if node.is_image_node {
+                            "🖼"
+                        } else if node.is_prompt_node {
+                            "📝"
+                        } else {
+                            "•"
+                        };
+                        ui.small(badge);
+                        ui.label(
+                            egui::RichText::new(format!("#{} {}", node.node_id, node.title))
+                                .small()
+                                .strong(),
+                        );
+                        if let Some(ports) = down_ports {
+                            ui.colored_label(
+                                color_down,
+                                egui::RichText::new(format!(".{}", ports.join(", ."))).small(),
+                            );
+                        } else if !node.downstream.is_empty() {
+                            let first = &node.downstream[0];
+                            let extra = if node.downstream.len() > 1 {
+                                format!(" +{}", node.downstream.len() - 1)
+                            } else {
+                                String::new()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "→ #{}.{}{}",
+                                    first.target_node_id, first.target_input_name, extra
+                                ))
+                                .small()
+                                .color(egui::Color32::from_gray(145)),
+                            );
+                        }
+                    });
+                })
+                .response;
+
+            card_resp = card_resp.interact(egui::Sense::click());
+            let full_rect = gutter_rect.union(card_resp.rect);
+            (gutter_rect, full_rect, card_resp)
+        });
+
+        let (gutter_rect, _full_rect, card_resp) = row_resp.inner;
+        row_rects.insert(node.node_id.clone(), gutter_rect);
+
+        if card_resp.hovered() {
+            hovered_id = Some(node.node_id.clone());
+        }
+        if card_resp.clicked() {
+            clicked_id = Some(node.node_id.clone());
+        }
+    }
+
+    if let Some(cid) = clicked_id {
+        if app.pinned_graph_node_id.as_deref() == Some(cid.as_str()) {
+            app.pinned_graph_node_id = None;
+        } else {
+            app.pinned_graph_node_id = Some(cid);
+        }
+    }
+
+    // Draw non-overlapping orthogonal connection lines in the left gutter for hovered or pinned node.
+    let draw_focus = hovered_id.or_else(|| app.pinned_graph_node_id.clone());
+    let painter = ui.painter();
+
+    // Subtle anchor dots for all rows
+    for (nid, rect) in &row_rects {
+        let dot_pos = egui::pos2(rect.right() - 4.0, rect.center().y);
+        let is_f = draw_focus.as_deref() == Some(nid.as_str());
+        painter.circle_filled(
+            dot_pos,
+            if is_f { 3.2 } else { 1.8 },
+            if is_f {
+                color_focus
+            } else {
+                egui::Color32::from_gray(95)
+            },
+        );
+    }
+
+    if let Some(ref fid) = draw_focus {
+        if let (Some(focus_node), Some(focus_rect)) = (
+            summaries.iter().find(|n| &n.node_id == fid),
+            row_rects.get(fid),
+        ) {
+            let mut lane_idx = 0usize;
+            let anchor_x = focus_rect.right() - 4.0;
+            let focus_y = focus_rect.center().y;
+
+            // Upstream -> Focus (cyan)
+            for up_id in &focus_node.upstream_node_ids {
+                if let Some(up_rect) = row_rects.get(up_id) {
+                    let lane_x = (anchor_x - 6.0 - (lane_idx as f32 * 4.5)).max(focus_rect.left() + 2.0);
+                    lane_idx += 1;
+                    let start_y = up_rect.center().y;
+                    let stroke = egui::Stroke::new(1.6, color_up);
+                    painter.line_segment([egui::pos2(anchor_x, start_y), egui::pos2(lane_x, start_y)], stroke);
+                    painter.line_segment([egui::pos2(lane_x, start_y), egui::pos2(lane_x, focus_y)], stroke);
+                    painter.line_segment([egui::pos2(lane_x, focus_y), egui::pos2(anchor_x, focus_y)], stroke);
+                    painter.circle_filled(egui::pos2(anchor_x, start_y), 2.5, color_up);
+                }
+            }
+
+            // Focus -> Downstream (amber)
+            let mut seen_targets: HashSet<String> = HashSet::new();
+            for edge in &focus_node.downstream {
+                if !seen_targets.insert(edge.target_node_id.clone()) {
+                    continue;
+                }
+                if let Some(dn_rect) = row_rects.get(&edge.target_node_id) {
+                    let lane_x = (anchor_x - 6.0 - (lane_idx as f32 * 4.5)).max(focus_rect.left() + 2.0);
+                    lane_idx += 1;
+                    let end_y = dn_rect.center().y;
+                    let stroke = egui::Stroke::new(1.6, color_down);
+                    painter.line_segment([egui::pos2(anchor_x, focus_y), egui::pos2(lane_x, focus_y)], stroke);
+                    painter.line_segment([egui::pos2(lane_x, focus_y), egui::pos2(lane_x, end_y)], stroke);
+                    painter.line_segment([egui::pos2(lane_x, end_y), egui::pos2(anchor_x, end_y)], stroke);
+                    painter.circle_filled(egui::pos2(anchor_x, end_y), 2.8, color_down);
+                }
+            }
+        }
+    }
 }
