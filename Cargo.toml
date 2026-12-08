@@ -1,0 +1,46 @@
+[package]
+name = "comfyui_prompt_studio"
+version = "0.1.0"
+edition = "2021"
+description = "Windows native Rust GUI for ComfyUI prompt ideation, LLM chat (Strata), SQLite prompt management, and single media preview"
+
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+debug = false
+incremental = true
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+urlencoding = "2"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+directories = "5"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_MediaFoundation",
+] }
+
+[dev-dependencies]
+tempfile = "3"
