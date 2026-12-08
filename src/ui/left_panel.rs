@@ -137,6 +137,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
 
                             // ComfyUI candidate file selector dropdown (from `/object_info`)
                             if !slot.available_files.is_empty() {
+                                let combo_w = ui.available_width().clamp(160.0, 420.0);
                                 let selected_display = if slot.filename.is_empty() {
                                     format!("ファイルを選択 ({}件)", slot.available_files.len())
                                 } else {
@@ -146,19 +147,22 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     "ref_img_choices_{}",
                                     slot.node_id
                                 ))
-                                .width(ui.available_width())
+                                .width(combo_w)
                                 .height(340.0)
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .selected_text(selected_display)
                                 .show_ui(ui, |ui| {
+                                    ui.set_max_width(combo_w);
+                                    let filter_w = (combo_w - 44.0).max(120.0);
                                     ui.horizontal(|ui| {
-                                        let clear_w = if slot.file_filter.is_empty() { 0.0 } else { 26.0 };
                                         ui.add(
                                             egui::TextEdit::singleline(&mut slot.file_filter)
                                                 .hint_text("ファイル名で絞り込み...")
-                                                .desired_width((ui.available_width() - clear_w).max(80.0)),
+                                                .desired_width(filter_w),
                                         );
-                                        if !slot.file_filter.is_empty() && ui.small_button("×").clicked() {
+                                        if !slot.file_filter.is_empty()
+                                            && ui.small_button("×").clicked()
+                                        {
                                             slot.file_filter.clear();
                                         }
                                     });

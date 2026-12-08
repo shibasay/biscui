@@ -140,30 +140,35 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.strong("現在のプロンプトをこのワークフローに保存");
-                ui.horizontal(|ui| {
-                    ui.label("タイトル:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.save_title)
-                            .hint_text("例: 夕暮れポートレート v2")
-                            .desired_width(ui.available_width()),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("日本語メモ:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.save_memo_ja)
-                            .hint_text("意図や良かった点など")
-                            .desired_width(ui.available_width()),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("タグ:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.save_tags_csv)
-                            .hint_text("カンマ区切り (例: sunset, portrait)")
-                            .desired_width(ui.available_width()),
-                    );
-                });
+                let input_w = (ui.available_width() - 88.0).clamp(120.0, 420.0);
+                egui::Grid::new("right_save_prompt_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("タイトル:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.save_title)
+                                .hint_text("例: 夕暮れポートレート v2")
+                                .desired_width(input_w),
+                        );
+                        ui.end_row();
+
+                        ui.label("日本語メモ:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.save_memo_ja)
+                                .hint_text("意図や良かった点など")
+                                .desired_width(input_w),
+                        );
+                        ui.end_row();
+
+                        ui.label("タグ:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.save_tags_csv)
+                                .hint_text("カンマ区切り (例: sunset, portrait)")
+                                .desired_width(input_w),
+                        );
+                        ui.end_row();
+                    });
                 ui.horizontal(|ui| {
                     if ui.button("保存する").clicked() {
                         app.save_current_prompt_to_db();
