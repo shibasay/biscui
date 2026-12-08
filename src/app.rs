@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use eframe::egui;
@@ -24,6 +24,46 @@ pub fn prompt_slot_key(node_id: &str, field_name: &str) -> String {
     format!("{}:{}", node_id, field_name)
 }
 
+/// Preview state for one image-input node in the currently loaded workflow.
+pub struct RefImageSlot {
+    pub node_id: String,
+    pub title: String,
+    pub class_type: String,
+    pub filename: String,
+    pub folder_type: String,
+    pub source_desc: String,
+    pub player: SingleMediaPlayer,
+    pub raw: Option<(String, Vec<u8>)>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub include_in_llm: bool,
+}
+
+impl RefImageSlot {
+    pub fn new(
+        node_id: String,
+        title: String,
+        class_type: String,
+        filename: String,
+        folder_type: String,
+    ) -> Self {
+        let tex_name = format!("ref_image_node_{}", node_id);
+        Self {
+            node_id,
+            title,
+            class_type,
+            filename,
+            folder_type,
+            source_desc: String::new(),
+            player: SingleMediaPlayer::new(tex_name),
+            raw: None,
+            loading: false,
+            error: None,
+            include_in_llm: true,
+        }
+    }
+}
+
 /// Asynchronous events returned from background tokio tasks to the egui UI thread.
 pub enum AppEvent {
     ComfyRefreshed {
@@ -41,12 +81,15 @@ pub enum AppEvent {
         error: String,
     },
     ReferenceImageLoaded {
+        node_id: String,
         filename: String,
+        source_desc: String,
         mime: String,
         raw_bytes: Vec<u8>,
         media: DecodedMedia,
     },
     ReferenceImageError {
+        node_id: String,
         filename: String,
         error: String,
     },
@@ -81,6 +124,8 @@ pub struct ComfyPromptStudioApp {
     pub comfy_connected: bool,
     pub comfy_busy: bool,
     pub available_workflows: Vec<WorkflowFileEntry>,
+    pub favorite_workflows: HashSet<String>,
+    pub workflow_favorites_only: bool,
     pub object_info: ObjectInfoMap,
     pub selected_workflow_path: Option<String>,
     pub current_workflow: Option<WorkflowRecord>,
@@ -88,11 +133,9 @@ pub struct ComfyPromptStudioApp {
     pub current_inspection: Option<WorkflowInspection>,
     pub current_prompt_values: BTreeMap<String, String>,
 
-    // Reference image (LoadImage) state
-    pub ref_image_player: SingleMediaPlayer,
-    pub ref_image_raw: Option<(String, Vec<u8>)>,
-    pub ref_image_filename: String,
-    pub ref_image_loading: bool,
+    // Multiple reference image nodes (LoadImage / LoadImageFromPath / etc.)
+    pub ref_image_slots: Vec<RefImageSlot>,
+    pub zoomed_ref_node_id: Option<String>,
 
     // Saved prompts (SQLite) state
     pub saved_prompts: Vec<SavedPrompt>,
@@ -137,10 +180,15 @@ impl ComfyPromptStudioApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let db_path = default_db_path();
         let db = AppDb::open(&db_path).unwrap_or_else(|e| {
-            tracing::error!("Failed to open DB at {:?}: {}; falling back to in-memory DB", db_path, e);
+            tracing::error!(
+                "Failed to open DB at {:?}: {}; falling back to in-memory DB",
+                db_path,
+                e
+            );
             AppDb::open_in_memory().expect("in-memory sqlite db")
         });
         let settings = db.load_settings().unwrap_or_default();
+        let favorite_workflows = db.list_favorite_workflow_paths().unwrap_or_default();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -158,16 +206,16 @@ impl ComfyPromptStudioApp {
             comfy_connected: false,
             comfy_busy: false,
             available_workflows: Vec::new(),
+            favorite_workflows,
+            workflow_favorites_only: false,
             object_info: ObjectInfoMap::new(),
             selected_workflow_path: None,
             current_workflow: None,
             current_raw_workflow: None,
             current_inspection: None,
             current_prompt_values: BTreeMap::new(),
-            ref_image_player: SingleMediaPlayer::new("ref_image_preview"),
-            ref_image_raw: None,
-            ref_image_filename: String::new(),
-            ref_image_loading: false,
+            ref_image_slots: Vec::new(),
+            zoomed_ref_node_id: None,
             saved_prompts: Vec::new(),
             prompt_search_query: String::new(),
             prompt_favorites_only: false,
@@ -222,6 +270,26 @@ impl ComfyPromptStudioApp {
         }
     }
 
+    pub fn toggle_workflow_favorite(&mut self, comfy_path: &str) {
+        match self.db.toggle_workflow_favorite(comfy_path) {
+            Ok(is_fav) => {
+                if is_fav {
+                    self.favorite_workflows.insert(comfy_path.to_string());
+                    self.set_info(format!("★ お気に入りに登録しました: {}", comfy_path));
+                } else {
+                    self.favorite_workflows.remove(comfy_path);
+                    self.set_info(format!("☆ お気に入りを解除しました: {}", comfy_path));
+                }
+                if let Some(ref mut wf) = self.current_workflow {
+                    if wf.comfy_path == comfy_path {
+                        wf.is_favorite = is_fav;
+                    }
+                }
+            }
+            Err(e) => self.set_error(format!("お気に入り切替に失敗: {}", e)),
+        }
+    }
+
     pub fn reload_saved_prompts(&mut self) {
         if let Some(ref wf) = self.current_workflow {
             match self.db.list_saved_prompts(
@@ -248,10 +316,31 @@ impl ComfyPromptStudioApp {
         }
     }
 
+    pub fn selected_vision_images(&self) -> Vec<(String, LlmImageAttachment)> {
+        self.ref_image_slots
+            .iter()
+            .filter(|s| s.include_in_llm)
+            .filter_map(|s| {
+                s.raw.as_ref().map(|(mime, bytes)| {
+                    (
+                        s.filename.clone(),
+                        LlmImageAttachment {
+                            mime_type: mime.clone(),
+                            bytes: bytes.clone(),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
     // ---------------------------------------------------------------- Actions
 
     pub fn refresh_comfy(&mut self, ctx: &egui::Context) {
         self.comfy_busy = true;
+        if let Ok(favs) = self.db.list_favorite_workflow_paths() {
+            self.favorite_workflows = favs;
+        }
         let client = ComfyClient::new(self.settings.comfy_base_url.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -335,9 +424,8 @@ impl ComfyPromptStudioApp {
         self.current_raw_workflow = None;
         self.current_inspection = None;
         self.current_prompt_values.clear();
-        self.ref_image_player.clear();
-        self.ref_image_raw = None;
-        self.ref_image_filename.clear();
+        self.ref_image_slots.clear();
+        self.zoomed_ref_node_id = None;
 
         let client = ComfyClient::new(self.settings.comfy_base_url.clone());
         let tx = self.tx.clone();
@@ -363,45 +451,120 @@ impl ComfyPromptStudioApp {
         });
     }
 
-    pub fn load_reference_image(&mut self, filename: String, ctx: &egui::Context) {
-        if filename.trim().is_empty() {
-            self.ref_image_player.clear();
-            self.ref_image_raw = None;
-            self.ref_image_filename.clear();
-            return;
+    /// Load a reference image for a specific image-input node.
+    /// Resolution order:
+    /// 1. Direct local filesystem read when `filename` is an existing absolute/relative path.
+    /// 2. Direct local read under configured `comfy_input_dir_hint` (if set).
+    /// 3. ComfyUI HTTP `GET /view?filename=...&subfolder=...&type={folder_type}`.
+    pub fn load_reference_image_slot(
+        &mut self,
+        node_id: String,
+        filename: String,
+        folder_type: String,
+        ctx: &egui::Context,
+    ) {
+        let trimmed = filename.trim().trim_matches('"').to_string();
+        if let Some(slot) = self.ref_image_slots.iter_mut().find(|s| s.node_id == node_id) {
+            slot.filename = trimmed.clone();
+            slot.folder_type = folder_type.clone();
+            slot.error = None;
+            if trimmed.is_empty() {
+                slot.loading = false;
+                slot.player.clear();
+                slot.raw = None;
+                return;
+            }
+            slot.loading = true;
         }
-        self.ref_image_loading = true;
-        self.ref_image_filename = filename.clone();
 
-        // ComfyUI LoadImage values may contain a subfolder like "sub/img.png" or "img.png [input]".
-        let clean = filename
-            .strip_suffix(" [input]")
-            .unwrap_or(&filename)
-            .trim()
-            .replace('\\', "/");
-        let (subfolder, base_name) = match clean.rsplit_once('/') {
-            Some((sub, name)) => (sub.to_string(), name.to_string()),
-            None => (String::new(), clean),
-        };
-
-        let client = ComfyClient::new(self.settings.comfy_base_url.clone());
+        let comfy_url = self.settings.comfy_base_url.clone();
+        let input_dir_hint = self.settings.comfy_input_dir_hint.trim().to_string();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            match client.get_view_bytes(&base_name, &subfolder, "input").await {
-                Ok(bytes) => {
-                    let mime = guess_image_mime(&base_name, &bytes);
+            let fetch_result: Result<(Vec<u8>, String), String> = async {
+                // 1) Direct local file path (e.g. `F:\images\ref.png`)
+                let direct_path = PathBuf::from(&trimmed);
+                if direct_path.is_file() {
+                    let p = direct_path.clone();
+                    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| format!("ローカルファイル読込失敗 ({}): {}", trimmed, e))?;
+                    return Ok((bytes, "ローカル直接参照".to_string()));
+                }
+
+                // 2) Configured ComfyUI input folder hint + relative path
+                if !input_dir_hint.is_empty() {
+                    let candidate = Path::new(&input_dir_hint).join(&trimmed);
+                    if candidate.is_file() {
+                        let p = candidate.clone();
+                        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| format!("ローカル入力フォルダ読込失敗: {}", e))?;
+                        return Ok((bytes, "ComfyUI input フォルダ直接参照".to_string()));
+                    }
+                }
+
+                // 3) ComfyUI HTTP `/view` endpoint
+                let norm = trimmed.replace('\\', "/");
+                let (subfolder, base_name) = match norm.rsplit_once('/') {
+                    Some((sub, name)) => (sub.to_string(), name.to_string()),
+                    None => (String::new(), norm),
+                };
+                let client = ComfyClient::new(comfy_url);
+                let primary_type = if folder_type.is_empty() {
+                    "input".to_string()
+                } else {
+                    folder_type.clone()
+                };
+                match client
+                    .get_view_bytes(&base_name, &subfolder, &primary_type)
+                    .await
+                {
+                    Ok(bytes) => Ok((bytes, format!("ComfyUI /view ({})", primary_type))),
+                    Err(first_err) => {
+                        if primary_type != "input" {
+                            if let Ok(bytes) =
+                                client.get_view_bytes(&base_name, &subfolder, "input").await
+                            {
+                                return Ok((bytes, "ComfyUI /view (input)".to_string()));
+                            }
+                        }
+                        Err(first_err.to_string())
+                    }
+                }
+            }
+            .await;
+
+            match fetch_result {
+                Ok((bytes, source_desc)) => {
+                    let mime = guess_image_mime(&trimmed, &bytes);
                     let raw_clone = bytes.clone();
-                    let label = filename.clone();
+                    let label = trimmed.clone();
+                    let local_opt = {
+                        let p = PathBuf::from(&trimmed);
+                        if p.is_file() {
+                            Some(p)
+                        } else if !input_dir_hint.is_empty() {
+                            let c = Path::new(&input_dir_hint).join(&trimmed);
+                            if c.is_file() { Some(c) } else { None }
+                        } else {
+                            None
+                        }
+                    };
                     let decoded = tokio::task::spawn_blocking(move || {
-                        decode_media_bytes(label, &bytes, false, None)
+                        decode_media_bytes(label, &bytes, false, local_opt)
                     })
                     .await;
                     match decoded {
                         Ok(Ok(media)) => {
                             let _ = tx.send(AppEvent::ReferenceImageLoaded {
-                                filename,
+                                node_id,
+                                filename: trimmed,
+                                source_desc,
                                 mime,
                                 raw_bytes: raw_clone,
                                 media,
@@ -409,27 +572,40 @@ impl ComfyPromptStudioApp {
                         }
                         Ok(Err(e)) => {
                             let _ = tx.send(AppEvent::ReferenceImageError {
-                                filename,
+                                node_id,
+                                filename: trimmed,
                                 error: e.to_string(),
                             });
                         }
                         Err(e) => {
                             let _ = tx.send(AppEvent::ReferenceImageError {
-                                filename,
+                                node_id,
+                                filename: trimmed,
                                 error: e.to_string(),
                             });
                         }
                     }
                 }
-                Err(e) => {
+                Err(error) => {
                     let _ = tx.send(AppEvent::ReferenceImageError {
-                        filename,
-                        error: e.to_string(),
+                        node_id,
+                        filename: trimmed,
+                        error,
                     });
                 }
             }
             ctx.request_repaint();
         });
+    }
+
+    pub fn pick_local_file_for_ref_slot(&mut self, node_id: String, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("画像ファイル", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+            .pick_file()
+        {
+            let path_str = path.to_string_lossy().to_string();
+            self.load_reference_image_slot(node_id, path_str, "input".to_string(), ctx);
+        }
     }
 
     pub fn refresh_llm_models(&mut self, ctx: &egui::Context) {
@@ -457,21 +633,19 @@ impl ComfyPromptStudioApp {
             return;
         }
         let Some(wf) = self.current_workflow.clone() else {
-            self.set_error("先に左ペインまたはツールバーからワークフローを選択してください。");
+            self.set_error("先にツールバーからワークフローを選択してください。");
             return;
         };
 
-        let attach_image = wf.send_image_to_llm && self.ref_image_raw.is_some();
-        let image_attachment = if attach_image {
-            self.ref_image_raw
-                .as_ref()
-                .map(|(mime, bytes)| LlmImageAttachment {
-                    mime_type: mime.clone(),
-                    bytes: bytes.clone(),
-                })
+        let images: Vec<LlmImageAttachment> = if wf.send_image_to_llm {
+            self.selected_vision_images()
+                .into_iter()
+                .map(|(_, att)| att)
+                .collect()
         } else {
-            None
+            Vec::new()
         };
+        let attach_image = !images.is_empty();
 
         // Snapshot prior history before appending the new user turn.
         let history = self.chat_messages.clone();
@@ -499,7 +673,7 @@ impl ComfyPromptStudioApp {
             system_prompt: wf.system_prompt.clone(),
             history,
             user_message: user_text,
-            image: image_attachment,
+            images,
         };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -572,7 +746,10 @@ impl ComfyPromptStudioApp {
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        self.set_info(format!("{} モデルをアンロード中...", settings.llm_engine.display_name()));
+        self.set_info(format!(
+            "{} モデルをアンロード中...",
+            settings.llm_engine.display_name()
+        ));
 
         self.rt.spawn(async move {
             let llm = LlmClient::new();
@@ -603,7 +780,9 @@ impl ComfyPromptStudioApp {
             return;
         };
         if wf.target_prompt_nodes.is_empty() {
-            self.set_error("対象プロンプトノードが未設定です。左ペインの「対象ノード設定」から選択してください。");
+            self.set_error(
+                "対象プロンプトノードが未設定です。左ペインの「対象ノード設定」から選択してください。",
+            );
             return;
         }
         let mut applied_count = 0usize;
@@ -646,7 +825,6 @@ impl ComfyPromptStudioApp {
             return;
         };
 
-        // 1) Obtain API prompt graph (fallback API JSON takes priority if user linked one).
         let base_api_prompt: serde_json::Value = if let Some(ref fb) = wf.fallback_api_json {
             match serde_json::from_str(fb) {
                 Ok(v) => v,
@@ -676,7 +854,6 @@ impl ComfyPromptStudioApp {
             return;
         };
 
-        // 2) Apply prompt overrides and seed setting.
         let final_api_prompt = match apply_overrides_to_api_prompt(
             &base_api_prompt,
             &self.current_prompt_values,
@@ -754,7 +931,10 @@ impl ComfyPromptStudioApp {
         self.rt.spawn(async move {
             let res = match client.get_latest_history_api_prompt().await {
                 Ok(Some(v)) => Ok(v),
-                Ok(None) => Err("実行履歴に API グラフが見つかりませんでした。先に ComfyUI Web UI で 1 回実行してください。".to_string()),
+                Ok(None) => Err(
+                    "実行履歴に API グラフが見つかりませんでした。先に ComfyUI Web UI で 1 回実行してください。"
+                        .to_string(),
+                ),
                 Err(e) => Err(e.to_string()),
             };
             let _ = tx.send(AppEvent::FallbackApiImported(res));
@@ -769,8 +949,9 @@ impl ComfyPromptStudioApp {
         {
             match std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()))
-            {
+                .and_then(|s| {
+                    serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string())
+                }) {
                 Ok(val) => {
                     self.apply_imported_fallback_api(val);
                 }
@@ -786,7 +967,9 @@ impl ComfyPromptStudioApp {
                 self.persist_current_workflow();
                 let insp = inspect_workflow(&api_json, Some(&self.object_info));
                 self.current_inspection = Some(insp);
-                self.set_info("フォールバック用 API フォーマット JSON をワークフローに紐付けました。");
+                self.set_info(
+                    "フォールバック用 API フォーマット JSON をワークフローに紐付けました。",
+                );
             }
         }
     }
@@ -830,7 +1013,10 @@ impl ComfyPromptStudioApp {
         for (k, v) in &item.prompts {
             self.current_prompt_values.insert(k.clone(), v.clone());
         }
-        self.set_info(format!("保存済みプロンプト「{}」を読み込みました。", item.title));
+        self.set_info(format!(
+            "保存済みプロンプト「{}」を読み込みました。",
+            item.title
+        ));
     }
 
     fn fetch_and_decode_latest_output(
@@ -851,7 +1037,6 @@ impl ComfyPromptStudioApp {
             if outputs.is_empty() {
                 outputs = fallback_outputs;
             }
-            // Pick single latest output: prefer video if present, otherwise last image.
             let chosen = outputs
                 .iter()
                 .rev()
@@ -861,7 +1046,8 @@ impl ComfyPromptStudioApp {
 
             let Some(item) = chosen else {
                 let _ = tx.send(AppEvent::OutputMediaError(
-                    "実行は完了しましたが、プレビュー可能な出力ファイルが見つかりませんでした。".to_string(),
+                    "実行は完了しましたが、プレビュー可能な出力ファイルが見つかりませんでした。"
+                        .to_string(),
                 ));
                 ctx.request_repaint();
                 return;
@@ -945,26 +1131,36 @@ impl ComfyPromptStudioApp {
                     let inspection = inspect_workflow(&raw_json, oi_ref);
                     self.current_raw_workflow = Some(raw_json);
 
-                    let mut image_to_load: Option<String> = None;
-                    let mut record_changed = false;
+                    // Populate ALL discovered image-input nodes and kick off parallel loading.
+                    self.ref_image_slots.clear();
+                    self.zoomed_ref_node_id = None;
+                    let mut to_load: Vec<(String, String, String)> = Vec::new();
+                    for img_node in &inspection.image_nodes {
+                        self.ref_image_slots.push(RefImageSlot::new(
+                            img_node.node_id.clone(),
+                            img_node.title.clone(),
+                            img_node.class_type.clone(),
+                            img_node.current_filename.clone(),
+                            img_node.folder_type.clone(),
+                        ));
+                        if !img_node.current_filename.trim().is_empty() {
+                            to_load.push((
+                                img_node.node_id.clone(),
+                                img_node.current_filename.clone(),
+                                img_node.folder_type.clone(),
+                            ));
+                        }
+                    }
 
+                    let mut record_changed = false;
                     if let Some(ref mut wf) = self.current_workflow {
-                        // Auto-select first image input node if unset.
                         if wf.target_image_node_id.is_none() {
                             if let Some(first_img) = inspection.image_nodes.first() {
                                 wf.target_image_node_id = Some(first_img.node_id.clone());
                                 record_changed = true;
                             }
                         }
-                        if let Some(ref img_id) = wf.target_image_node_id {
-                            if let Some(found) =
-                                inspection.image_nodes.iter().find(|n| &n.node_id == img_id)
-                            {
-                                image_to_load = Some(found.current_filename.clone());
-                            }
-                        }
 
-                        // Auto-populate target prompt nodes on first load if empty.
                         if wf.target_prompt_nodes.is_empty() {
                             for p in inspection.prompt_nodes.iter().take(2) {
                                 wf.target_prompt_nodes.push(TargetPromptNode {
@@ -979,7 +1175,6 @@ impl ComfyPromptStudioApp {
                             }
                         }
 
-                        // Populate current prompt text editors from workflow defaults.
                         self.current_prompt_values.clear();
                         for slot in &wf.target_prompt_nodes {
                             let key = prompt_slot_key(&slot.node_id, &slot.field_name);
@@ -997,10 +1192,14 @@ impl ComfyPromptStudioApp {
                     if record_changed {
                         self.persist_current_workflow();
                     }
-                    if let Some(fname) = image_to_load {
-                        self.load_reference_image(fname, ctx);
+                    for (nid, fname, ftype) in to_load {
+                        self.load_reference_image_slot(nid, fname, ftype, ctx);
                     }
-                    self.set_info(format!("ワークフロー「{}」を読み込みました。", comfy_path));
+                    self.set_info(format!(
+                        "ワークフロー「{}」を読み込みました（画像入力 {} 件）。",
+                        comfy_path,
+                        self.ref_image_slots.len()
+                    ));
                 }
                 AppEvent::WorkflowLoadError { comfy_path, error } => {
                     self.set_error(format!(
@@ -1009,19 +1208,35 @@ impl ComfyPromptStudioApp {
                     ));
                 }
                 AppEvent::ReferenceImageLoaded {
+                    node_id,
                     filename,
+                    source_desc,
                     mime,
                     raw_bytes,
                     media,
                 } => {
-                    self.ref_image_loading = false;
-                    self.ref_image_filename = filename;
-                    self.ref_image_raw = Some((mime, raw_bytes));
-                    self.ref_image_player.set_media(media);
+                    if let Some(slot) = self.ref_image_slots.iter_mut().find(|s| s.node_id == node_id) {
+                        slot.loading = false;
+                        slot.error = None;
+                        slot.filename = filename;
+                        slot.source_desc = source_desc;
+                        slot.raw = Some((mime, raw_bytes));
+                        slot.player.set_media(media);
+                    }
                 }
-                AppEvent::ReferenceImageError { filename, error } => {
-                    self.ref_image_loading = false;
-                    self.set_error(format!("参照画像「{}」の取得に失敗: {}", filename, error));
+                AppEvent::ReferenceImageError {
+                    node_id,
+                    filename,
+                    error,
+                } => {
+                    if let Some(slot) = self.ref_image_slots.iter_mut().find(|s| s.node_id == node_id) {
+                        slot.loading = false;
+                        slot.error = Some(error.clone());
+                    }
+                    self.set_error(format!(
+                        "参照画像 (Node {} / 「{}」) の取得に失敗: {}",
+                        node_id, filename, error
+                    ));
                 }
                 AppEvent::LlmModelsLoaded(res) => match res {
                     Ok(models) => {
@@ -1058,7 +1273,9 @@ impl ComfyPromptStudioApp {
                     Err(e) => self.set_error(format!("LLM アンロード失敗: {}", e)),
                 },
                 AppEvent::ComfyFreeFinished(res) => match res {
-                    Ok(()) => self.set_info("ComfyUI のモデル・VRAM キャッシュを解放しました (/free)。"),
+                    Ok(()) => {
+                        self.set_info("ComfyUI のモデル・VRAM キャッシュを解放しました (/free)。")
+                    }
                     Err(e) => self.set_error(format!("ComfyUI メモリ解放失敗: {}", e)),
                 },
                 AppEvent::ComfyPromptQueued {
@@ -1066,7 +1283,8 @@ impl ComfyPromptStudioApp {
                     unload_note,
                 } => {
                     self.active_prompt_id = Some(prompt_id.clone());
-                    self.execution_status = format!("実行中 (prompt_id: {})", &prompt_id[..prompt_id.len().min(8)]);
+                    self.execution_status =
+                        format!("実行中 (prompt_id: {})", &prompt_id[..prompt_id.len().min(8)]);
                     if let Some(note) = unload_note {
                         self.set_info(format!("{} / キュー投入完了", note));
                     } else {
@@ -1102,7 +1320,6 @@ impl ComfyPromptStudioApp {
                                     self.execution_status = format!("ノード {} 実行中...", node_id);
                                 }
                                 None => {
-                                    // Execution finished!
                                     self.execution_running = false;
                                     self.execution_progress = None;
                                     self.execution_node = None;
@@ -1201,7 +1418,7 @@ impl eframe::App for ComfyPromptStudioApp {
         // Top toolbar
         ui::toolbar::show_toolbar(self, ctx);
 
-        // Optional status bar at bottom
+        // Status bar at bottom
         egui::TopBottomPanel::bottom("status_bar")
             .exact_height(26.0)
             .show(ctx, |ui| {
@@ -1219,11 +1436,11 @@ impl eframe::App for ComfyPromptStudioApp {
                 });
             });
 
-        // Left Pane: Workflow reference image, target node config, Saved Prompts (DB)
+        // Left Pane: Multiple Reference Images, Target Node Config, Saved Prompts (DB)
         egui::SidePanel::left("left_workflow_panel")
             .resizable(true)
-            .default_width(320.0)
-            .min_width(240.0)
+            .default_width(340.0)
+            .min_width(250.0)
             .show(ctx, |ui| {
                 ui::left_panel::show_left_panel(self, ctx, ui);
             });
@@ -1241,6 +1458,44 @@ impl eframe::App for ComfyPromptStudioApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui::chat_panel::show_chat_panel(self, ctx, ui);
         });
+
+        // Optional zoomed preview window for a reference image
+        if let Some(zoom_id) = self.zoomed_ref_node_id.clone() {
+            let mut open = true;
+            let title = self
+                .ref_image_slots
+                .iter()
+                .find(|s| s.node_id == zoom_id)
+                .map(|s| format!("参照画像プレビュー — {} (Node {})", s.title, s.node_id))
+                .unwrap_or_else(|| "参照画像プレビュー".to_string());
+            egui::Window::new(title)
+                .open(&mut open)
+                .resizable(true)
+                .default_size([720.0, 560.0])
+                .show(ctx, |ui| {
+                    if let Some(slot) = self
+                        .ref_image_slots
+                        .iter_mut()
+                        .find(|s| s.node_id == zoom_id)
+                    {
+                        let max_sz = egui::vec2(
+                            ui.available_width().max(120.0),
+                            (ui.available_height() - 28.0).max(120.0),
+                        );
+                        if let Some(tex) = slot.player.update_and_texture(ctx) {
+                            ui::draw_fitted_texture(ui, tex, max_sz);
+                            let sz = tex.size();
+                            ui.weak(format!(
+                                "{} ({}x{}) [{}]",
+                                slot.filename, sz[0], sz[1], slot.source_desc
+                            ));
+                        }
+                    }
+                });
+            if !open {
+                self.zoomed_ref_node_id = None;
+            }
+        }
 
         // Settings modal window
         if self.settings_open {

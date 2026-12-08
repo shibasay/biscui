@@ -1,6 +1,6 @@
 //! SQLite persistence layer: settings, workflows, saved prompts, and chat messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,7 @@ impl AppDb {
                 send_image_to_llm INTEGER NOT NULL DEFAULT 0,
                 seed_mode TEXT NOT NULL DEFAULT 'randomize',
                 fixed_seed INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
 
@@ -104,6 +105,11 @@ impl AppDb {
                 ON chat_messages(workflow_id);
             "#,
         )?;
+        // Safe migration for existing databases created before `is_favorite` was added.
+        let _ = self.conn.execute(
+            "ALTER TABLE workflows ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -176,7 +182,7 @@ impl AppDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, comfy_path, display_name, system_prompt, target_image_node_id,
                     target_prompt_nodes_json, fallback_api_json, send_image_to_llm,
-                    seed_mode, fixed_seed, updated_at
+                    seed_mode, fixed_seed, is_favorite, updated_at
              FROM workflows WHERE comfy_path = ?1",
         )?;
         stmt.query_row(params![comfy_path], Self::workflow_row)
@@ -188,11 +194,28 @@ impl AppDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, comfy_path, display_name, system_prompt, target_image_node_id,
                     target_prompt_nodes_json, fallback_api_json, send_image_to_llm,
-                    seed_mode, fixed_seed, updated_at
-             FROM workflows ORDER BY updated_at DESC, id DESC",
+                    seed_mode, fixed_seed, is_favorite, updated_at
+             FROM workflows ORDER BY is_favorite DESC, updated_at DESC, id DESC",
         )?;
         let rows = stmt.query_map([], Self::workflow_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn list_favorite_workflow_paths(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT comfy_path FROM workflows WHERE is_favorite = 1")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn toggle_workflow_favorite(&self, comfy_path: &str) -> Result<bool> {
+        let mut wf = self.get_or_create_workflow(comfy_path)?;
+        wf.is_favorite = !wf.is_favorite;
+        self.update_workflow(&wf)?;
+        Ok(wf.is_favorite)
     }
 
     pub fn update_workflow(&self, record: &WorkflowRecord) -> Result<()> {
@@ -207,8 +230,9 @@ impl AppDb {
                 send_image_to_llm = ?6,
                 seed_mode = ?7,
                 fixed_seed = ?8,
-                updated_at = ?9
-             WHERE id = ?10",
+                is_favorite = ?9,
+                updated_at = ?10
+             WHERE id = ?11",
             params![
                 record.display_name,
                 record.system_prompt,
@@ -218,6 +242,7 @@ impl AppDb {
                 record.send_image_to_llm,
                 seed_mode_to_str(record.seed_mode),
                 record.fixed_seed as i64,
+                record.is_favorite,
                 now_rfc3339(),
                 record.id,
             ],
@@ -231,6 +256,7 @@ impl AppDb {
             serde_json::from_str(&nodes_json).unwrap_or_default();
         let seed_mode: String = row.get(8)?;
         let send_image_to_llm: i64 = row.get(7)?;
+        let is_favorite: i64 = row.get(10)?;
         Ok(WorkflowRecord {
             id: row.get(0)?,
             comfy_path: row.get(1)?,
@@ -242,7 +268,8 @@ impl AppDb {
             send_image_to_llm: send_image_to_llm != 0,
             seed_mode: str_to_seed_mode(&seed_mode),
             fixed_seed: row.get::<_, i64>(9)? as u64,
-            updated_at: row.get(10)?,
+            is_favorite: is_favorite != 0,
+            updated_at: row.get(11)?,
         })
     }
 
@@ -730,5 +757,26 @@ mod tests {
         drop(reloaded);
         let reopened = AppDb::open(&db_path).unwrap();
         assert!(reopened.list_workflows().unwrap().len() >= 1);
+    }
+
+    #[test]
+    fn workflow_favorite_toggle_and_list() {
+        let db = AppDb::open_in_memory().unwrap();
+        let a = db.get_or_create_workflow("a.json").unwrap();
+        let b = db.get_or_create_workflow("b.json").unwrap();
+        assert!(!a.is_favorite);
+        assert!(!b.is_favorite);
+
+        assert!(db.toggle_workflow_favorite("b.json").unwrap());
+        let favs = db.list_favorite_workflow_paths().unwrap();
+        assert!(favs.contains("b.json"));
+        assert!(!favs.contains("a.json"));
+
+        let listed = db.list_workflows().unwrap();
+        assert_eq!(listed[0].comfy_path, "b.json");
+        assert!(listed[0].is_favorite);
+
+        assert!(!db.toggle_workflow_favorite("b.json").unwrap());
+        assert!(db.list_favorite_workflow_paths().unwrap().is_empty());
     }
 }

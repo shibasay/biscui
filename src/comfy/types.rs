@@ -93,7 +93,10 @@ pub struct DiscoveredImageNode {
     pub class_type: String,
     pub title: String,
     pub field_name: String,
+    /// Filename or full local file path (e.g. `"hero.png"`, `"sub/hero.png"`, or `"F:\\imgs\\hero.png"`).
     pub current_filename: String,
+    /// ComfyUI folder type when relative (`"input"`, `"output"`, `"temp"`).
+    pub folder_type: String,
 }
 
 /// A text/prompt-input node discovered in a workflow.

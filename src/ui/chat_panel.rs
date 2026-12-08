@@ -51,23 +51,29 @@ pub fn show_chat_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 }
             });
 
+        let selected_images: Vec<String> = app
+            .ref_image_slots
+            .iter()
+            .filter(|s| s.include_in_llm && s.raw.is_some())
+            .map(|s| s.filename.clone())
+            .collect();
+
         ui.horizontal(|ui| {
-            let has_img = app.ref_image_raw.is_some();
             if ui
                 .checkbox(&mut wf.send_image_to_llm, "参照画像を LLM へ送信 (Vision)")
-                .on_hover_text("ON にすると、左ペインの参照画像を Strata 上の VLM へ添付して相談します")
+                .on_hover_text("ON にすると、左ペインで「LLM送信」にチェックされた参照画像（複数可）を Strata 上の VLM へ添付します")
                 .changed()
             {
                 wf_dirty = true;
             }
             if wf.send_image_to_llm {
-                if has_img {
+                if !selected_images.is_empty() {
                     ui.colored_label(
                         egui::Color32::from_rgb(130, 210, 160),
-                        format!("[添付対象: {}]", app.ref_image_filename),
+                        format!("[添付対象: {}枚]", selected_images.len()),
                     );
                 } else {
-                    ui.weak("（参照画像が未読込のためテキストのみ送信されます）");
+                    ui.weak("（読込済みの参照画像がないためテキストのみ送信されます）");
                 }
             }
         });

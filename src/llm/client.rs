@@ -37,7 +37,7 @@ pub struct LlmChatRequest {
     pub system_prompt: String,
     pub history: Vec<crate::models::ChatMessage>,
     pub user_message: String,
-    pub image: Option<LlmImageAttachment>,
+    pub images: Vec<LlmImageAttachment>,
 }
 
 /// Thin wrapper around a [`reqwest::Client`] for LLM interactions.
@@ -82,21 +82,23 @@ pub fn build_chat_payload(model: &str, req: &LlmChatRequest) -> serde_json::Valu
         messages.push(json!({ "role": role, "content": msg.content }));
     }
 
-    // Current user message (plain text or multimodal with image).
-    match &req.image {
-        Some(img) => {
+    // Current user message (plain text or multimodal with 1+ images).
+    if req.images.is_empty() {
+        messages.push(json!({ "role": "user", "content": req.user_message }));
+    } else {
+        let mut parts = Vec::with_capacity(1 + req.images.len());
+        parts.push(json!({ "type": "text", "text": req.user_message }));
+        for img in &req.images {
             let encoded = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
-            messages.push(json!({
-                "role": "user",
-                "content": [
-                    { "type": "text", "text": req.user_message },
-                    { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", img.mime_type, encoded) } }
-                ]
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{};base64,{}", img.mime_type, encoded) }
             }));
         }
-        None => {
-            messages.push(json!({ "role": "user", "content": req.user_message }));
-        }
+        messages.push(json!({
+            "role": "user",
+            "content": parts
+        }));
     }
 
     json!({
@@ -535,7 +537,7 @@ mod tests {
             system_prompt: "You are helpful.".to_string(),
             history: history.clone(),
             user_message: "describe a cat".to_string(),
-            image: None,
+            images: Vec::new(),
         };
         let payload = build_chat_payload("test-model", &req);
         assert_eq!(payload["model"], serde_json::json!("test-model"));
@@ -548,16 +550,23 @@ mod tests {
         assert_eq!(messages[2]["role"], serde_json::json!("assistant"));
         assert!(messages.last().unwrap()["content"].is_string());
 
-        // Vision request: image_url present, max_tokens still absent
+        // Vision request with multiple images: image_url parts present, max_tokens still absent
         let bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let bytes2 = vec![0x01, 0x02, 0x03];
         let req = LlmChatRequest {
             system_prompt: String::new(),
             history: history.clone(),
-            user_message: "describe this image".to_string(),
-            image: Some(LlmImageAttachment {
-                mime_type: "image/png".to_string(),
-                bytes: bytes.clone(),
-            }),
+            user_message: "describe these images".to_string(),
+            images: vec![
+                LlmImageAttachment {
+                    mime_type: "image/png".to_string(),
+                    bytes: bytes.clone(),
+                },
+                LlmImageAttachment {
+                    mime_type: "image/jpeg".to_string(),
+                    bytes: bytes2.clone(),
+                },
+            ],
         };
         let payload = build_chat_payload("test-model", &req);
         assert!(payload.get("max_tokens").is_none());
@@ -566,10 +575,11 @@ mod tests {
         let last = messages.last().unwrap();
         assert_eq!(last["role"], serde_json::json!("user"));
         let content = last["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2);
+        assert_eq!(content.len(), 3);
         assert_eq!(content[0]["type"], serde_json::json!("text"));
-        assert_eq!(content[0]["text"], serde_json::json!("describe this image"));
+        assert_eq!(content[0]["text"], serde_json::json!("describe these images"));
         assert_eq!(content[1]["type"], serde_json::json!("image_url"));
+        assert_eq!(content[2]["type"], serde_json::json!("image_url"));
         let url = content[1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
         let decoded = base64::engine::general_purpose::STANDARD
@@ -696,7 +706,7 @@ mod tests {
             system_prompt: String::new(),
             history: Vec::new(),
             user_message: "give me a prompt".to_string(),
-            image: None,
+            images: Vec::new(),
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),

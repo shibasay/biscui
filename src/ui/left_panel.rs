@@ -10,79 +10,132 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // ================================================================
-            // 1. Reference Image Preview (LoadImage node)
+            // 1. Reference Images Preview (Supports multiple image-input nodes)
             // ================================================================
-            ui.heading("参照画像 (入力ノード)");
-
-            let mut image_node_changed: Option<(String, String)> = None;
-            let image_nodes = app
-                .current_inspection
-                .as_ref()
-                .map(|i| i.image_nodes.clone())
-                .unwrap_or_default();
-
-            if image_nodes.is_empty() {
-                ui.weak("画像入力ノードなし（またはワークフロー未選択）");
-            } else {
-                let current_id = app
-                    .current_workflow
-                    .as_ref()
-                    .and_then(|w| w.target_image_node_id.clone());
-                let selected_text = current_id
-                    .as_deref()
-                    .and_then(|id| image_nodes.iter().find(|n| n.node_id == id))
-                    .map(|n| format!("{} (Node {})", n.title, n.node_id))
-                    .unwrap_or_else(|| "ノードを選択".to_string());
-
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("left_image_node_select")
-                        .width(ui.available_width() - 56.0)
-                        .selected_text(selected_text)
-                        .show_ui(ui, |ui| {
-                            for n in &image_nodes {
-                                let label =
-                                    format!("{} (Node {}): {}", n.title, n.node_id, n.current_filename);
-                                let sel = current_id.as_deref() == Some(n.node_id.as_str());
-                                if ui.selectable_label(sel, label).clicked() {
-                                    image_node_changed =
-                                        Some((n.node_id.clone(), n.current_filename.clone()));
-                                }
-                            }
-                        });
-                    if ui.small_button("再読込").clicked() {
-                        if let Some(id) = current_id.as_deref() {
-                            if let Some(n) = image_nodes.iter().find(|n| n.node_id == id) {
-                                image_node_changed =
-                                    Some((n.node_id.clone(), n.current_filename.clone()));
+            ui.horizontal(|ui| {
+                ui.heading(format!("参照画像 ({})", app.ref_image_slots.len()));
+                if !app.ref_image_slots.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("全再読込")
+                            .on_hover_text("すべての画像入力ノードの参照画像を再読み込みします")
+                            .clicked()
+                        {
+                            let list: Vec<(String, String, String)> = app
+                                .ref_image_slots
+                                .iter()
+                                .map(|s| {
+                                    (s.node_id.clone(), s.filename.clone(), s.folder_type.clone())
+                                })
+                                .collect();
+                            for (nid, fname, ftype) in list {
+                                app.load_reference_image_slot(nid, fname, ftype, ctx);
                             }
                         }
-                    }
-                });
+                    });
+                }
+            });
 
-                if let Some((node_id, filename)) = image_node_changed {
-                    if let Some(ref mut wf) = app.current_workflow {
-                        wf.target_image_node_id = Some(node_id);
-                    }
-                    app.persist_current_workflow();
-                    app.load_reference_image(filename, ctx);
+            if app.ref_image_slots.is_empty() {
+                ui.weak("画像入力ノードなし（またはワークフロー未選択）");
+            } else {
+                let mut reload_req: Option<(String, String, String)> = None;
+                let mut pick_file_req: Option<String> = None;
+                let mut zoom_req: Option<String> = None;
+
+                let slot_count = app.ref_image_slots.len();
+                let thumb_max_h = if slot_count == 1 { 210.0 } else { 150.0 };
+
+                for slot in &mut app.ref_image_slots {
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("{} (Node {})", slot.title, slot.node_id));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.checkbox(&mut slot.include_in_llm, "LLM送信")
+                                            .on_hover_text("中央ペインの Vision ON 時にこの画像を LLM へ添付します");
+                                    },
+                                );
+                            });
+
+                            if slot.loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("画像を読み込み中...");
+                                });
+                            } else if let Some(tex) = slot.player.update_and_texture(ctx) {
+                                let avail_w = ui.available_width().max(120.0);
+                                let size = tex.size();
+                                draw_fitted_texture(ui, tex, egui::vec2(avail_w, thumb_max_h));
+                                ui.horizontal(|ui| {
+                                    ui.weak(format!(
+                                        "{}x{} [{}]",
+                                        size[0], size[1], slot.source_desc
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("拡大").clicked() {
+                                                zoom_req = Some(slot.node_id.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            } else if let Some(ref err) = slot.error {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(235, 110, 110),
+                                    format!("読込失敗: {}", err),
+                                );
+                            } else {
+                                ui.weak("画像未設定（下のパス入力またはファイル選択で直接参照できます）");
+                            }
+
+                            // Path / filename bar + direct local file picker
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut slot.filename)
+                                        .hint_text("ファイル名 または ローカル画像パス...")
+                                        .desired_width((ui.available_width() - 102.0).max(80.0)),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    reload_req = Some((
+                                        slot.node_id.clone(),
+                                        slot.filename.clone(),
+                                        slot.folder_type.clone(),
+                                    ));
+                                }
+                                if ui.small_button("読込").clicked() {
+                                    reload_req = Some((
+                                        slot.node_id.clone(),
+                                        slot.filename.clone(),
+                                        slot.folder_type.clone(),
+                                    ));
+                                }
+                                if ui
+                                    .small_button("参照...")
+                                    .on_hover_text("ローカルPC上の画像ファイルを直接選んでプレビューします")
+                                    .clicked()
+                                {
+                                    pick_file_req = Some(slot.node_id.clone());
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
                 }
 
-                if app.ref_image_loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("参照画像を取得中...");
-                    });
-                } else if let Some(tex) = app.ref_image_player.update_and_texture(ctx) {
-                    let avail_w = ui.available_width().max(120.0);
-                    let max_size = egui::vec2(avail_w, 220.0);
-                    draw_fitted_texture(ui, tex, max_size);
-                    let size = tex.size();
-                    ui.weak(format!(
-                        "{} ({}x{})",
-                        app.ref_image_filename, size[0], size[1]
-                    ));
-                } else if !app.ref_image_filename.is_empty() {
-                    ui.weak(format!("画像未表示: {}", app.ref_image_filename));
+                if let Some((nid, fname, ftype)) = reload_req {
+                    app.load_reference_image_slot(nid, fname, ftype, ctx);
+                }
+                if let Some(nid) = pick_file_req {
+                    app.pick_local_file_for_ref_slot(nid, ctx);
+                }
+                if let Some(nid) = zoom_req {
+                    app.zoomed_ref_node_id = Some(nid);
                 }
             }
 
@@ -209,14 +262,18 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .small_button("API JSON ファイル読込")
-                            .on_hover_text("ComfyUI の Export (API) で保存した JSON をこのワークフローに紐付けます")
+                            .on_hover_text(
+                                "ComfyUI の Export (API) で保存した JSON をこのワークフローに紐付けます",
+                            )
                             .clicked()
                         {
                             app.import_fallback_api_from_file();
                         }
                         if ui
                             .small_button("直近履歴から API 取得")
-                            .on_hover_text("ComfyUI Web UI で直前に実行した /history から変換済み API グラフを取り込みます")
+                            .on_hover_text(
+                                "ComfyUI Web UI で直前に実行した /history から変換済み API グラフを取り込みます",
+                            )
                             .clicked()
                         {
                             app.import_fallback_api_from_history(ctx);

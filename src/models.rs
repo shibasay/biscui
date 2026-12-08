@@ -62,6 +62,8 @@ pub struct AppSettings {
     pub auto_unload_llm_before_comfy: bool,
     pub auto_free_comfy_before_llm: bool,
     pub show_reasoning_content: bool,
+    #[serde(default)]
+    pub comfy_input_dir_hint: String,
     pub comfy_output_dir_hint: String,
 }
 
@@ -80,6 +82,7 @@ impl Default for AppSettings {
             auto_unload_llm_before_comfy: true,
             auto_free_comfy_before_llm: false,
             show_reasoning_content: false,
+            comfy_input_dir_hint: String::new(),
             comfy_output_dir_hint: String::new(),
         }
     }
@@ -146,6 +149,7 @@ pub struct WorkflowRecord {
     pub send_image_to_llm: bool,
     pub seed_mode: SeedMode,
     pub fixed_seed: u64,
+    pub is_favorite: bool,
     pub updated_at: String,
 }
 

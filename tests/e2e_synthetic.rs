@@ -368,10 +368,10 @@ async fn end_to_end_synthetic_workflow_llm_unload_comfy_and_db() {
             system_prompt: wf_record.system_prompt.clone(),
             history: vec![],
             user_message: "夕暮れで髪がなびく感じの英語プロンプトにして".to_string(),
-            image: Some(LlmImageAttachment {
+            images: vec![LlmImageAttachment {
                 mime_type: mime,
                 bytes: ref_bytes,
-            }),
+            }],
         },
         ev_tx,
         cancel_rx,

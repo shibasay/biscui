@@ -25,6 +25,14 @@ pub fn show_settings_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) 
                     );
                 });
                 ui.horizontal(|ui| {
+                    ui.label("入力フォルダ (任意):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.settings_draft.comfy_input_dir_hint)
+                            .hint_text("例: F:\\ComfyUI\\input (参照画像をローカルから直接読む場合)")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.horizontal(|ui| {
                     ui.label("出力フォルダ (任意):");
                     ui.add(
                         egui::TextEdit::singleline(&mut app.settings_draft.comfy_output_dir_hint)

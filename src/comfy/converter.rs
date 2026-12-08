@@ -118,6 +118,281 @@ fn looks_like_text_class(class_type: &str) -> bool {
     TEXT_LIKE_CLASSES.contains(&class_type)
 }
 
+const IMAGE_PATH_FIELD_CANDIDATES: &[&str] = &[
+    "image",
+    "image_path",
+    "filepath",
+    "file_path",
+    "path",
+    "filename",
+    "file",
+    "img_path",
+    "image_file",
+    "url_or_path",
+];
+
+const IMAGE_DIR_FIELD_CANDIDATES: &[&str] = &["directory", "folder", "dir", "subfolder"];
+
+const IMAGE_RESERVED_TOKENS: &[&str] = &[
+    "input",
+    "output",
+    "temp",
+    "image",
+    "none",
+    "null",
+    "true",
+    "false",
+    "fixed",
+    "increment",
+    "decrement",
+    "randomize",
+    "single_image",
+    "incremental_image",
+];
+
+const IMAGE_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
+];
+
+fn is_reserved_image_token(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || IMAGE_RESERVED_TOKENS.iter().any(|r| r.eq_ignore_ascii_case(t))
+}
+
+fn strip_comfy_folder_suffix(raw: &str) -> (String, Option<&'static str>) {
+    let trimmed = raw.trim();
+    for (suffix, ftype) in [
+        (" [input]", "input"),
+        (" [output]", "output"),
+        (" [temp]", "temp"),
+    ] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            return (stripped.trim().to_string(), Some(ftype));
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+fn looks_like_image_filename(s: &str) -> bool {
+    let (clean, _) = strip_comfy_folder_suffix(s);
+    let lower = clean.to_lowercase();
+    IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_absolute_local_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || s.starts_with("\\\\")
+        || s.starts_with('/')
+}
+
+fn find_image_upload_fields(object_info: Option<&ObjectInfoMap>, class_type: &str) -> Vec<String> {
+    let Some(oi) = object_info else {
+        return Vec::new();
+    };
+    let Some(info) = oi.get(class_type) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, spec_opt) in collect_ordered_input_specs(info) {
+        let is_img = spec_opt
+            .as_ref()
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_object)
+            .and_then(|cfg| cfg.get("image_upload"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if is_img {
+            out.push(key);
+        }
+    }
+    out
+}
+
+fn is_image_input_class(class_type: &str, object_info: Option<&ObjectInfoMap>) -> bool {
+    let lower = class_type.to_lowercase();
+    if lower.contains("save") || lower.contains("preview") {
+        return false;
+    }
+    if lower.contains("loadimage")
+        || lower.contains("imageload")
+        || lower.contains("load_image")
+        || lower.contains("load image")
+    {
+        return true;
+    }
+    !find_image_upload_fields(object_info, class_type).is_empty()
+}
+
+/// Resolve a string value from an API inputs map, following `[upstream_node_id, slot]`
+/// links recursively through string/primitive nodes.
+fn resolve_api_string_value(
+    api_map: Option<&Map<String, Value>>,
+    val: &Value,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    let arr = val.as_array()?;
+    let upstream_id = arr.first()?.as_str().map(String::from).or_else(|| {
+        arr.first().and_then(Value::as_u64).map(|n| n.to_string())
+    })?;
+    let upstream_inputs = api_map?
+        .get(&upstream_id)?
+        .get("inputs")?
+        .as_object()?;
+    for key in ["value", "text", "string", "path", "filepath", "file_path", "image", "image_path"] {
+        if let Some(v) = upstream_inputs.get(key) {
+            if let Some(s) = resolve_api_string_value(api_map, v, depth + 1) {
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract `(field_name, filename_or_path, folder_type)` for an image loader node.
+fn resolve_image_reference(
+    mapped_inputs: &Map<String, Value>,
+    raw_widgets: &[Value],
+    api_map: Option<&Map<String, Value>>,
+    object_info: Option<&ObjectInfoMap>,
+    class_type: &str,
+) -> (String, String, String) {
+    let mut folder_type = "input".to_string();
+
+    // Detect folder_type if explicitly provided (e.g., "input", "output", "temp").
+    for key in ["type", "folder_type", "source", "directory_type"] {
+        if let Some(v) = mapped_inputs.get(key).and_then(Value::as_str) {
+            let lower = v.trim().to_lowercase();
+            if matches!(lower.as_str(), "input" | "output" | "temp") {
+                folder_type = lower;
+                break;
+            }
+        }
+    }
+    if folder_type == "input" {
+        for w in raw_widgets {
+            if let Some(s) = w.as_str() {
+                let lower = s.trim().to_lowercase();
+                if matches!(lower.as_str(), "output" | "temp") {
+                    folder_type = lower;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Optional directory/subfolder prefix in the same node.
+    let mut dir_prefix: Option<String> = None;
+    for key in IMAGE_DIR_FIELD_CANDIDATES {
+        if let Some(val) = mapped_inputs.get(*key) {
+            if let Some(s) = resolve_api_string_value(api_map, val, 0) {
+                let trimmed = s.trim();
+                if matches!(trimmed.to_ascii_lowercase().as_str(), "input" | "output" | "temp") {
+                    folder_type = trimmed.to_ascii_lowercase();
+                } else if !trimmed.is_empty() {
+                    dir_prefix = Some(trimmed.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    // 1) Try object_info image_upload fields, then known path/image field names.
+    let mut field_candidates = find_image_upload_fields(object_info, class_type);
+    for &c in IMAGE_PATH_FIELD_CANDIDATES {
+        if !field_candidates.iter().any(|x| x == c) {
+            field_candidates.push(c.to_string());
+        }
+    }
+
+    let mut chosen_field: Option<String> = None;
+    let mut chosen_path: Option<String> = None;
+
+    for field in &field_candidates {
+        if let Some(val) = mapped_inputs.get(field) {
+            if let Some(s) = resolve_api_string_value(api_map, val, 0) {
+                if !is_reserved_image_token(&s) {
+                    chosen_field = Some(field.clone());
+                    chosen_path = Some(s);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: scan any remaining string value in mapped_inputs that looks like an image/path.
+    if chosen_path.is_none() {
+        for (k, v) in mapped_inputs {
+            if IMAGE_DIR_FIELD_CANDIDATES.contains(&k.as_str()) {
+                continue;
+            }
+            if let Some(s) = resolve_api_string_value(api_map, v, 0) {
+                if !is_reserved_image_token(&s)
+                    && (looks_like_image_filename(&s) || s.contains('\\') || s.contains('/'))
+                {
+                    chosen_field = Some(k.clone());
+                    chosen_path = Some(s);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3) Fallback: scan raw_widgets array, skipping reserved tokens like "input" / "image".
+    if chosen_path.is_none() {
+        let mut path_like: Option<String> = None;
+        let mut any_non_reserved: Option<String> = None;
+        for w in raw_widgets {
+            let Some(s) = w.as_str() else {
+                continue;
+            };
+            if is_reserved_image_token(s) {
+                continue;
+            }
+            if looks_like_image_filename(s) {
+                chosen_path = Some(s.to_string());
+                break;
+            }
+            if path_like.is_none() && (s.contains('\\') || s.contains('/')) {
+                path_like = Some(s.to_string());
+            }
+            if any_non_reserved.is_none() {
+                any_non_reserved = Some(s.to_string());
+            }
+        }
+        if chosen_path.is_none() {
+            chosen_path = path_like.or(any_non_reserved);
+        }
+    }
+
+    let raw_selected = chosen_path.unwrap_or_default();
+    let (mut clean_path, suffix_ftype) = strip_comfy_folder_suffix(&raw_selected);
+    if let Some(ft) = suffix_ftype {
+        folder_type = ft.to_string();
+    }
+
+    if let Some(dir) = dir_prefix {
+        if !clean_path.is_empty() && !is_absolute_local_path(&clean_path) {
+            let sep = if dir.contains('\\') { "\\" } else { "/" };
+            let trimmed_dir = dir.trim_end_matches(['/', '\\']);
+            let trimmed_file = clean_path.trim_start_matches(['/', '\\']);
+            clean_path = format!("{}{}{}", trimmed_dir, sep, trimmed_file);
+        }
+    }
+
+    let field_name = chosen_field.unwrap_or_else(|| "image".to_string());
+    (field_name, clean_path, folder_type)
+}
+
 /// Inspect a workflow (either LiteGraph UI format or ComfyUI API format).
 pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -> WorkflowInspection {
     let mut inspection = WorkflowInspection {
@@ -129,6 +404,13 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
     };
 
     if let Some(nodes) = workflow.get("nodes").and_then(Value::as_array) {
+        // Pre-convert UI workflow to API graph so we get accurately named widgets & resolved links.
+        let empty_oi = ObjectInfoMap::new();
+        let converted_api = convert_ui_to_api(workflow, object_info.unwrap_or(&empty_oi))
+            .ok()
+            .map(|(v, _)| v);
+        let api_map = converted_api.as_ref().and_then(Value::as_object);
+
         // UI (LiteGraph) format.
         for node in nodes {
             let Some(class_type) = node.get("type").and_then(Value::as_str) else {
@@ -138,6 +420,10 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 ));
                 continue;
             };
+            // Skip muted nodes (mode == 2).
+            if node.get("mode").and_then(Value::as_i64) == Some(2) {
+                continue;
+            }
             let id = node
                 .get("id")
                 .map(|v| v.to_string())
@@ -146,14 +432,34 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
             let widgets = widgets_values_of(node);
             let connected = input_names_of(node);
 
-            if class_type.contains("LoadImage") {
-                let filename = widgets.first().and_then(Value::as_str).unwrap_or("").to_string();
+            // Gather best-available named inputs map: converted API inputs + raw widgets_values object.
+            let mut mapped_inputs = api_map
+                .and_then(|m| m.get(&id))
+                .and_then(|n| n.get("inputs"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(obj) = node.get("widgets_values").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    mapped_inputs.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+
+            if is_image_input_class(class_type, object_info) {
+                let (field_name, filename, folder_type) = resolve_image_reference(
+                    &mapped_inputs,
+                    &widgets,
+                    api_map,
+                    object_info,
+                    class_type,
+                );
                 inspection.image_nodes.push(DiscoveredImageNode {
                     node_id: id.clone(),
                     class_type: class_type.to_string(),
                     title: title.clone(),
-                    field_name: "image".to_string(),
+                    field_name,
                     current_filename: filename,
+                    folder_type,
                 });
             }
 
@@ -170,7 +476,12 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                             "text".to_string()
                         }
                     });
-                let text = widgets.first().and_then(Value::as_str).unwrap_or("").to_string();
+                let text = mapped_inputs
+                    .get(&field_name)
+                    .and_then(Value::as_str)
+                    .or_else(|| widgets.first().and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
                 let role = infer_prompt_role(&title, &connected);
                 inspection.prompt_nodes.push(DiscoveredPromptNode {
                     node_id: id.clone(),
@@ -183,17 +494,21 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
             }
 
             for field in ["seed", "noise_seed"] {
-                if is_seed_class(class_type) {
-                    if let Some(seed) = widgets.first().and_then(Value::as_u64) {
-                        inspection.seed_nodes.push(DiscoveredSeedNode {
-                            node_id: id.clone(),
-                            class_type: class_type.to_string(),
-                            title: title.clone(),
-                            field_name: field.to_string(),
-                            current_seed: seed,
-                        });
-                        break;
+                if let Some(seed) = mapped_inputs.get(field).and_then(Value::as_u64).or_else(|| {
+                    if is_seed_class(class_type) {
+                        widgets.first().and_then(Value::as_u64)
+                    } else {
+                        None
                     }
+                }) {
+                    inspection.seed_nodes.push(DiscoveredSeedNode {
+                        node_id: id.clone(),
+                        class_type: class_type.to_string(),
+                        title: title.clone(),
+                        field_name: field.to_string(),
+                        current_seed: seed,
+                    });
+                    break;
                 }
             }
         }
@@ -218,17 +533,21 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
                 .unwrap_or(class_type)
                 .to_string();
 
-            if class_type.contains("LoadImage") {
-                let filename = inputs
-                    .get("image")
-                    .map(|v| v.as_str().map(String::from).unwrap_or_default())
-                    .unwrap_or_default();
+            if is_image_input_class(class_type, object_info) {
+                let (field_name, filename, folder_type) = resolve_image_reference(
+                    &inputs,
+                    &[],
+                    Some(obj),
+                    object_info,
+                    class_type,
+                );
                 inspection.image_nodes.push(DiscoveredImageNode {
                     node_id: node_id.clone(),
                     class_type: class_type.to_string(),
                     title: title.clone(),
-                    field_name: "image".to_string(),
+                    field_name,
                     current_filename: filename,
+                    folder_type,
                 });
             }
 
@@ -1251,5 +1570,61 @@ mod tests {
         assert_eq!(insp.prompt_nodes.len(), 1);
         assert_eq!(insp.prompt_nodes[0].field_name, "value");
         assert_eq!(insp.prompt_nodes[0].current_text, "cinematic sunrise");
+    }
+
+    #[test]
+    fn inspect_image_nodes_skips_input_token_and_handles_multiple_paths_and_links() {
+        let oi_json = json!({
+            "LoadImage": {
+                "input": { "required": { "image": [["a.png"], {"image_upload": true}] } },
+                "input_order": { "required": ["image"] }
+            },
+            "CustomLoadImageFolderFirst": {
+                "input": {
+                    "required": {
+                        "folder_type": [["input", "output"], {}],
+                        "image": [["hero.png"], {"image_upload": true}]
+                    }
+                },
+                "input_order": { "required": ["folder_type", "image"] }
+            },
+            "LoadImageFromPath": {
+                "input": { "required": { "image_path": ["STRING", {}] } },
+                "input_order": { "required": ["image_path"] }
+            },
+            "PrimitiveString": {
+                "input": { "required": { "value": ["STRING", {}] } },
+                "input_order": { "required": ["value"] }
+            }
+        });
+        let oi: ObjectInfoMap = serde_json::from_value(oi_json).unwrap();
+        let ui = json!({
+            "nodes": [
+                // 1) Folder type first in widgets_values array ("input" MUST NOT be chosen!)
+                {"id": 1, "type": "CustomLoadImageFolderFirst", "title": "Ref A", "widgets_values": ["input", "hero.png"]},
+                // 2) Object-shaped widgets_values where "folder_type": "input" sorts before "image"
+                {"id": 2, "type": "LoadImage", "title": "Ref B", "widgets_values": {"folder_type": "input", "image": "sub/pose.webp"}},
+                // 3) Full local Windows path
+                {"id": 3, "type": "LoadImageFromPath", "title": "Local Ref", "widgets_values": ["F:\\images\\ref_local.png"]},
+                // 4) Linked from PrimitiveString
+                {"id": 4, "type": "PrimitiveString", "widgets_values": ["C:\\data\\linked_ref.jpg"]},
+                {"id": 5, "type": "LoadImageFromPath", "title": "Linked Ref", "inputs": [{"name": "image_path", "type": "STRING", "link": 10}], "widgets_values": [""]},
+                // 5) Unknown custom image node without object_info, array starts with "input"
+                {"id": 6, "type": "UnknownLoadImageNode", "title": "Unknown Ref", "widgets_values": ["input", "fallback_pic.png [output]"]}
+            ],
+            "links": [
+                [10, 4, 0, 5, 0, "STRING"]
+            ]
+        });
+
+        let insp = inspect_workflow(&ui, Some(&oi));
+        assert_eq!(insp.image_nodes.len(), 5);
+        assert_eq!(insp.image_nodes[0].current_filename, "hero.png");
+        assert_eq!(insp.image_nodes[0].folder_type, "input");
+        assert_eq!(insp.image_nodes[1].current_filename, "sub/pose.webp");
+        assert_eq!(insp.image_nodes[2].current_filename, "F:\\images\\ref_local.png");
+        assert_eq!(insp.image_nodes[3].current_filename, "C:\\data\\linked_ref.jpg");
+        assert_eq!(insp.image_nodes[4].current_filename, "fallback_pic.png");
+        assert_eq!(insp.image_nodes[4].folder_type, "output");
     }
 }
