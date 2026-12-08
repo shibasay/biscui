@@ -299,14 +299,21 @@ fn resolve_image_reference(
     }
 
     // Optional directory/subfolder prefix in the same node.
+    // Ignore UI-filter sentinel values such as "(all)", "(root)", or ".".
     let mut dir_prefix: Option<String> = None;
     for key in IMAGE_DIR_FIELD_CANDIDATES {
         if let Some(val) = mapped_inputs.get(*key) {
             if let Some(s) = resolve_api_string_value(api_map, val, 0) {
                 let trimmed = s.trim();
-                if matches!(trimmed.to_ascii_lowercase().as_str(), "input" | "output" | "temp") {
-                    folder_type = trimmed.to_ascii_lowercase();
-                } else if !trimmed.is_empty() {
+                let lower = trimmed.to_ascii_lowercase();
+                if matches!(lower.as_str(), "input" | "output" | "temp") {
+                    folder_type = lower;
+                } else if !trimmed.is_empty()
+                    && !matches!(
+                        lower.as_str(),
+                        "(all)" | "(root)" | "all" | "root" | "." | "./" | "none"
+                    )
+                {
                     dir_prefix = Some(trimmed.to_string());
                     break;
                 }
@@ -390,10 +397,26 @@ fn resolve_image_reference(
 
     if let Some(dir) = dir_prefix {
         if !clean_path.is_empty() && !is_absolute_local_path(&clean_path) {
-            let sep = if dir.contains('\\') { "\\" } else { "/" };
-            let trimmed_dir = dir.trim_end_matches(['/', '\\']);
-            let trimmed_file = clean_path.trim_start_matches(['/', '\\']);
-            clean_path = format!("{}{}{}", trimmed_dir, sep, trimmed_file);
+            let norm_dir = dir.replace('\\', "/");
+            let trimmed_dir = norm_dir.trim_matches('/');
+            let norm_file = clean_path.replace('\\', "/");
+            let trimmed_file = norm_file.trim_start_matches('/');
+            // Avoid duplicating subfolder when `image` already carries the relative path
+            // (e.g. `subfolder = "h3_edit"` and `image = "h3_edit/p_001.jpg"`).
+            let already_prefixed = !trimmed_dir.is_empty()
+                && (trimmed_file
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", trimmed_dir.to_ascii_lowercase()))
+                    || trimmed_file.eq_ignore_ascii_case(trimmed_dir));
+            if !trimmed_dir.is_empty() && !already_prefixed {
+                let sep = if dir.contains('\\') { "\\" } else { "/" };
+                clean_path = format!(
+                    "{}{}{}",
+                    dir.trim_end_matches(['/', '\\']),
+                    sep,
+                    clean_path.trim_start_matches(['/', '\\'])
+                );
+            }
         }
     }
 
@@ -1676,5 +1699,58 @@ mod tests {
         assert!(!obj.contains_key("39"), "output-less unknown UI widget must be omitted");
         assert!(!obj.contains_key("40"), "bypassed node must be omitted");
         assert!(warnings.iter().any(|w| w.contains("SomeOtherFrontendWidget")));
+    }
+
+    #[test]
+    fn inspect_load_image_with_metadata_subfolder_filter_does_not_duplicate_path() {
+        let oi_json = json!({
+            "LoadImageWithMetadataNode": {
+                "input": {
+                    "required": {
+                        "source": [["input", "output"], {"default": "input"}],
+                        "subfolder": [["(all)", "(root)", "h3_edit"], {"default": "(all)"}],
+                        "sort_by": [["newest", "oldest"], {"default": "newest"}],
+                        "image": [["p_01.jpg", "h3_edit/p_02.jpg"], {"image_upload": true}]
+                    }
+                },
+                "input_order": { "required": ["source", "subfolder", "sort_by", "image"] }
+            }
+        });
+        let oi: ObjectInfoMap = serde_json::from_value(oi_json).unwrap();
+        let ui = json!({
+            "nodes": [
+                {
+                    "id": 10,
+                    "type": "LoadImageWithMetadataNode",
+                    "title": "Load Image With Metadata (all)",
+                    "widgets_values": ["output", "(all)", "newest", "p_01.jpg", "image"]
+                },
+                {
+                    "id": 11,
+                    "type": "LoadImageWithMetadataNode",
+                    "title": "Load Image With Metadata (root)",
+                    "widgets_values": ["input", "(root)", "newest", "root_img.png", "image"]
+                },
+                {
+                    "id": 12,
+                    "type": "LoadImageWithMetadataNode",
+                    "title": "Load Image With Metadata (subfolder)",
+                    "widgets_values": ["output", "h3_edit", "newest", "h3_edit/p_02.jpg", "image"]
+                }
+            ],
+            "links": []
+        });
+
+        let insp = inspect_workflow(&ui, Some(&oi));
+        assert_eq!(insp.image_nodes.len(), 3);
+
+        assert_eq!(insp.image_nodes[0].folder_type, "output");
+        assert_eq!(insp.image_nodes[0].current_filename, "p_01.jpg");
+
+        assert_eq!(insp.image_nodes[1].folder_type, "input");
+        assert_eq!(insp.image_nodes[1].current_filename, "root_img.png");
+
+        assert_eq!(insp.image_nodes[2].folder_type, "output");
+        assert_eq!(insp.image_nodes[2].current_filename, "h3_edit/p_02.jpg");
     }
 }
