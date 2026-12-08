@@ -1080,7 +1080,9 @@ impl<'a> UiConverter<'a> {
         out
     }
 
-    /// Consume positional widget values according to ordered widget specs.
+    /// Consume positional widget values according to ordered widget specs,
+    /// including recursive expansion of ComfyUI V3 `COMFY_DYNAMICCOMBO_V3`
+    /// conditional sub-widgets flattened with dot-notation keys.
     fn consume_widgets(
         &mut self,
         out: &mut Map<String, Value>,
@@ -1089,24 +1091,64 @@ impl<'a> UiConverter<'a> {
         treat_all_as_widget: bool,
     ) {
         let mut cursor = 0usize;
+        self.consume_widgets_recursive(out, pairs, widgets, &mut cursor, "", treat_all_as_widget);
+    }
+
+    fn consume_widgets_recursive(
+        &mut self,
+        out: &mut Map<String, Value>,
+        pairs: &[(String, Option<Value>)],
+        widgets: &[Value],
+        cursor: &mut usize,
+        prefix: &str,
+        treat_all_as_widget: bool,
+    ) {
         for (name, spec) in pairs {
+            let is_dynamic_combo = spec.as_ref().map(spec_is_dynamic_combo).unwrap_or(false);
             let is_w = if treat_all_as_widget {
                 true
             } else {
-                spec.as_ref().map(spec_is_widget).unwrap_or(false)
+                is_dynamic_combo || spec.as_ref().map(spec_is_widget).unwrap_or(false)
             };
             if !is_w {
                 continue;
             }
-            if cursor >= widgets.len() {
+            if *cursor >= widgets.len() {
                 break;
             }
-            out.insert(name.clone(), widgets[cursor].clone());
-            cursor += 1;
+            let full_key = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}.{}", prefix, name)
+            };
+            let val = widgets[*cursor].clone();
+            out.insert(full_key.clone(), val.clone());
+            *cursor += 1;
+
+            // ComfyUI V3 dynamic combo (`COMFY_DYNAMICCOMBO_V3`):
+            // expand conditional sub-widgets for the active option key.
+            if is_dynamic_combo {
+                if let Some(selected_key) = val.as_str() {
+                    if let Some(sub_pairs) =
+                        spec.as_ref().and_then(|s| extract_dynamic_combo_sub_specs(s, selected_key))
+                    {
+                        self.consume_widgets_recursive(
+                            out,
+                            &sub_pairs,
+                            widgets,
+                            cursor,
+                            &full_key,
+                            false,
+                        );
+                    }
+                }
+                continue;
+            }
+
             // Skip LiteGraph UI-only trailing widget entries:
             // 1) control_after_generate following seed-like widgets
             // 2) "image" upload button placeholder following image_upload widgets
-            if let Some(next) = widgets.get(cursor) {
+            if let Some(next) = widgets.get(*cursor) {
                 let name_seed_like = name == "seed" || name == "noise_seed";
                 let cfg_obj = spec
                     .as_ref()
@@ -1126,13 +1168,90 @@ impl<'a> UiConverter<'a> {
                     .map(|s| CONTROL_STRINGS.contains(&s))
                     .unwrap_or(false);
                 if is_ctrl && (name_seed_like || ctrl_cfg) {
-                    cursor += 1;
+                    *cursor += 1;
                 } else if img_upload && next.as_str() == Some("image") {
-                    cursor += 1;
+                    *cursor += 1;
                 }
             }
         }
     }
+}
+
+/// Returns true when a `/object_info` input spec is a ComfyUI V3 dynamic combo.
+fn spec_is_dynamic_combo(spec: &Value) -> bool {
+    spec.as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        == Some("COMFY_DYNAMICCOMBO_V3")
+}
+
+/// Extract ordered sub-input `(name, spec)` pairs for a selected option key
+/// inside a `COMFY_DYNAMICCOMBO_V3` spec.
+fn extract_dynamic_combo_sub_specs(
+    spec: &Value,
+    selected_key: &str,
+) -> Option<Vec<(String, Option<Value>)>> {
+    let cfg = spec.as_array()?.get(1)?.as_object()?;
+    let options = cfg.get("options")?.as_array()?;
+    let matched = options.iter().find(|opt| {
+        opt.get("key")
+            .and_then(Value::as_str)
+            .map(|k| k == selected_key)
+            .unwrap_or(false)
+    })?;
+
+    let inputs_container = matched.get("inputs").and_then(Value::as_object);
+    let mut pairs: Vec<(String, Option<Value>)> = Vec::new();
+
+    if let Some(inputs_obj) = inputs_container {
+        let mut found_nested = false;
+        if let Some(req) = inputs_obj.get("required").and_then(Value::as_object) {
+            found_nested = true;
+            if let Some(order) = inputs_obj
+                .get("input_order")
+                .and_then(|o| o.get("required"))
+                .and_then(Value::as_array)
+            {
+                for k in order.iter().filter_map(Value::as_str) {
+                    pairs.push((k.to_string(), req.get(k).cloned()));
+                }
+            } else {
+                for (k, v) in req {
+                    pairs.push((k.clone(), Some(v.clone())));
+                }
+            }
+        }
+        if let Some(opt) = inputs_obj.get("optional").and_then(Value::as_object) {
+            found_nested = true;
+            if let Some(order) = inputs_obj
+                .get("input_order")
+                .and_then(|o| o.get("optional"))
+                .and_then(Value::as_array)
+            {
+                for k in order.iter().filter_map(Value::as_str) {
+                    pairs.push((k.to_string(), opt.get(k).cloned()));
+                }
+            } else {
+                for (k, v) in opt {
+                    pairs.push((k.clone(), Some(v.clone())));
+                }
+            }
+        }
+        if !found_nested {
+            for (k, v) in inputs_obj {
+                if k == "hidden" || k == "input_order" {
+                    continue;
+                }
+                pairs.push((k.clone(), Some(v.clone())));
+            }
+        }
+    } else if let Some(req) = matched.get("required").and_then(Value::as_object) {
+        for (k, v) in req {
+            pairs.push((k.clone(), Some(v.clone())));
+        }
+    }
+
+    Some(pairs)
 }
 
 /// Determine whether a widget spec represents a widget value slot.
@@ -1151,7 +1270,7 @@ fn spec_is_widget(spec: &Value) -> bool {
         Value::Array(_) => true, // COMBO
         Value::String(t) => matches!(
             t.as_str(),
-            "INT" | "FLOAT" | "STRING" | "BOOLEAN" | "COMBO"
+            "INT" | "FLOAT" | "STRING" | "BOOLEAN" | "COMBO" | "COMFY_DYNAMICCOMBO_V3"
         ),
         _ => false,
     }
@@ -1200,7 +1319,7 @@ pub fn apply_overrides_to_api_prompt(
         inputs.insert(target_field, Value::String(text.clone()));
     }
 
-    // Seed handling across all nodes.
+    // Seed handling across all nodes (including dotted V3 sub-keys like `sampling_mode.seed`).
     let mut rng = rand::thread_rng();
     for (_id, node) in obj.iter_mut() {
         if let Some(inputs) = node
@@ -1208,10 +1327,14 @@ pub fn apply_overrides_to_api_prompt(
             .and_then(|n| n.get_mut("inputs"))
             .and_then(|v| v.as_object_mut())
         {
-            for name in ["seed", "noise_seed"] {
-                let Some(value) = inputs.get_mut(name) else {
+            for (name, value) in inputs.iter_mut() {
+                let is_seed_key = name == "seed"
+                    || name == "noise_seed"
+                    || name.ends_with(".seed")
+                    || name.ends_with(".noise_seed");
+                if !is_seed_key {
                     continue;
-                };
+                }
                 if value.is_array() || !value.is_number() {
                     // Linked seeds are `[node_id, slot]` arrays: leave untouched.
                     continue;
@@ -1748,5 +1871,95 @@ mod tests {
 
         assert_eq!(insp.image_nodes[3].folder_type, "output");
         assert_eq!(insp.image_nodes[3].current_filename, "h3_edit/h3_edit/p_03.jpg");
+    }
+
+    #[test]
+    fn convert_v3_dynamic_combo_text_generate_v2_preserves_mtp_alignment() {
+        let oi_json = json!({
+            "TextGenerateV2": {
+                "input": {
+                    "required": {
+                        "clip": ["CLIP"],
+                        "prompt": ["STRING", {"multiline": true}],
+                        "max_length": ["INT", {"default": 512}],
+                        "sampling_mode": [
+                            "COMFY_DYNAMICCOMBO_V3",
+                            {
+                                "options": [
+                                    {
+                                        "key": "on",
+                                        "inputs": {
+                                            "required": {
+                                                "temperature": ["FLOAT", {"default": 0.7}],
+                                                "top_k": ["INT", {"default": 64}],
+                                                "top_p": ["FLOAT", {"default": 0.95}],
+                                                "min_p": ["FLOAT", {"default": 0.05}],
+                                                "repetition_penalty": ["FLOAT", {"default": 1.05}],
+                                                "presence_penalty": ["FLOAT", {"default": 0.0}],
+                                                "seed": ["INT", {"default": 0, "control_after_generate": true}]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "key": "off",
+                                        "inputs": {}
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    "optional": {
+                        "thinking": ["BOOLEAN", {"default": false}],
+                        "use_default_template": ["BOOLEAN", {"default": true}],
+                        "mtp": ["COMBO", {"options": ["auto", "off", "2", "3", "4", "5", "tree2s1", "tree4s1m8"], "default": "auto"}]
+                    }
+                },
+                "input_order": {
+                    "required": ["clip", "prompt", "max_length", "sampling_mode"],
+                    "optional": ["thinking", "use_default_template", "mtp"]
+                }
+            }
+        });
+        let oi: ObjectInfoMap = serde_json::from_value(oi_json).unwrap();
+        let ui = json!({
+            "nodes": [
+                {
+                    "id": 29,
+                    "type": "TextGenerateV2",
+                    "mode": 0,
+                    "inputs": [{"name": "clip", "type": "CLIP", "link": null}],
+                    "widgets_values": [
+                        "describe the scene",
+                        512,
+                        "on",
+                        0.7,
+                        64,
+                        0.95,
+                        0.05,
+                        1.05,
+                        0.0,
+                        4242,
+                        "randomize",
+                        false,
+                        true,
+                        "auto"
+                    ]
+                }
+            ],
+            "links": []
+        });
+
+        let (api, warnings) = convert_ui_to_api(&ui, &oi).unwrap();
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let inputs = &api["29"]["inputs"];
+        assert_eq!(inputs["prompt"], json!("describe the scene"));
+        assert_eq!(inputs["max_length"], json!(512));
+        assert_eq!(inputs["sampling_mode"], json!("on"));
+        assert_eq!(inputs["sampling_mode.temperature"], json!(0.7));
+        assert_eq!(inputs["sampling_mode.top_k"], json!(64));
+        assert_eq!(inputs["sampling_mode.seed"], json!(4242));
+        assert_eq!(inputs["thinking"], json!(false));
+        assert_eq!(inputs["use_default_template"], json!(true));
+        assert_eq!(inputs["mtp"], json!("auto"));
     }
 }
