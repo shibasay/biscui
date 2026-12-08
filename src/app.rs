@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, watch};
 use crate::comfy::client::ComfyClient;
 use crate::comfy::converter::{
     apply_image_overrides_to_api_prompt, apply_overrides_to_api_prompt, convert_ui_to_api,
-    inspect_workflow,
+    inspect_workflow, ImageOverride,
 };
 use crate::comfy::types::{
     ComfyWsEvent, NodeConnectionRef, ObjectInfoMap, OutputMediaRef, WorkflowFileEntry,
@@ -139,6 +139,7 @@ pub enum AppEvent {
     ReferenceImageLoaded {
         node_id: String,
         filename: String,
+        resolved_folder_type: Option<String>,
         source_desc: String,
         mime: String,
         raw_bytes: Vec<u8>,
@@ -611,7 +612,7 @@ impl ComfyPromptStudioApp {
         let ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let fetch_result: Result<(Vec<u8>, String, Option<PathBuf>), String> = async {
+            let fetch_result: Result<(Vec<u8>, String, Option<PathBuf>, Option<String>), String> = async {
                 // 1) Direct local file path (e.g. `F:\images\ref.png`)
                 let direct_path = PathBuf::from(&trimmed);
                 if direct_path.is_file() {
@@ -620,7 +621,7 @@ impl ComfyPromptStudioApp {
                         .await
                         .map_err(|e| e.to_string())?
                         .map_err(|e| format!("ローカルファイル読込失敗 ({}): {}", trimmed, e))?;
-                    return Ok((bytes, "ローカル直接参照".to_string(), Some(direct_path)));
+                    return Ok((bytes, "ローカル直接参照".to_string(), Some(direct_path), None));
                 }
 
                 // Strip optional leading folder prefix like `input/...`, `output/...`, `temp/...`
@@ -637,9 +638,9 @@ impl ComfyPromptStudioApp {
                 };
 
                 // 2) Direct local lookup under configured ComfyUI input/output hints
-                for (label, hint_dir) in [
-                    ("ComfyUI input フォルダ直接参照", &input_dir_hint),
-                    ("ComfyUI output フォルダ直接参照", &output_dir_hint),
+                for (ftype_name, label, hint_dir) in [
+                    ("input", "ComfyUI input フォルダ直接参照", &input_dir_hint),
+                    ("output", "ComfyUI output フォルダ直接参照", &output_dir_hint),
                 ] {
                     if hint_dir.is_empty() {
                         continue;
@@ -652,7 +653,12 @@ impl ComfyPromptStudioApp {
                                 .await
                                 .map_err(|e| e.to_string())?
                                 .map_err(|e| format!("ローカルフォルダ読込失敗: {}", e))?;
-                            return Ok((bytes, label.to_string(), Some(candidate)));
+                            return Ok((
+                                bytes,
+                                label.to_string(),
+                                Some(candidate),
+                                Some(ftype_name.to_string()),
+                            ));
                         }
                     }
                 }
@@ -682,7 +688,12 @@ impl ComfyPromptStudioApp {
                 for ftype in &try_types {
                     match client.get_view_bytes(&base_name, &subfolder, ftype).await {
                         Ok(bytes) => {
-                            return Ok((bytes, format!("ComfyUI /view ({})", ftype), None));
+                            return Ok((
+                                bytes,
+                                format!("ComfyUI /view ({})", ftype),
+                                None,
+                                Some(ftype.clone()),
+                            ));
                         }
                         Err(e) => {
                             last_err = e.to_string();
@@ -691,22 +702,22 @@ impl ComfyPromptStudioApp {
                 }
 
                 // 4) Bounded recursive filename search under configured input/output hint directories
-                let hint_dirs: Vec<(String, PathBuf)> = [
-                    ("ComfyUI input サブフォルダ直接参照", &input_dir_hint),
-                    ("ComfyUI output サブフォルダ直接参照", &output_dir_hint),
+                let hint_dirs: Vec<(String, String, PathBuf)> = [
+                    ("input", "ComfyUI input サブフォルダ直接参照", &input_dir_hint),
+                    ("output", "ComfyUI output サブフォルダ直接参照", &output_dir_hint),
                 ]
                 .into_iter()
-                .filter(|(_, d)| !d.is_empty())
-                .map(|(l, d)| (l.to_string(), PathBuf::from(d)))
+                .filter(|(_, _, d)| !d.is_empty())
+                .map(|(ft, l, d)| (ft.to_string(), l.to_string(), PathBuf::from(d)))
                 .collect();
 
                 if !hint_dirs.is_empty() && !base_name.is_empty() {
                     let target_name = base_name.clone();
                     let found = tokio::task::spawn_blocking(move || {
-                        for (label, root) in hint_dirs {
+                        for (ft, label, root) in hint_dirs {
                             if let Some(p) = find_file_in_dir_bounded(&root, &target_name, 3, 5000) {
                                 if let Ok(bytes) = std::fs::read(&p) {
-                                    return Some((bytes, label, p));
+                                    return Some((bytes, label, p, ft));
                                 }
                             }
                         }
@@ -716,8 +727,8 @@ impl ComfyPromptStudioApp {
                     .ok()
                     .flatten();
 
-                    if let Some((bytes, label, p)) = found {
-                        return Ok((bytes, label, Some(p)));
+                    if let Some((bytes, label, p, ft)) = found {
+                        return Ok((bytes, label, Some(p), Some(ft)));
                     }
                 }
 
@@ -729,7 +740,7 @@ impl ComfyPromptStudioApp {
             .await;
 
             match fetch_result {
-                Ok((bytes, source_desc, local_opt)) => {
+                Ok((bytes, source_desc, local_opt, resolved_folder_type)) => {
                     let mime = guess_image_mime(&trimmed, &bytes);
                     let raw_clone = bytes.clone();
                     let label = trimmed.clone();
@@ -742,6 +753,7 @@ impl ComfyPromptStudioApp {
                             let _ = tx.send(AppEvent::ReferenceImageLoaded {
                                 node_id,
                                 filename: trimmed,
+                                resolved_folder_type,
                                 source_desc,
                                 mime,
                                 raw_bytes: raw_clone,
@@ -1045,12 +1057,24 @@ impl ComfyPromptStudioApp {
             }
         };
 
-        // Also inject any reference image selected from ComfyUI's dropdown list in this app.
+        // Also inject any reference image selected from ComfyUI's dropdown list in this app
+        // (syncing its resolved `input`/`output` folder type so nodes like LoadImageWithMetadataNode validate).
         let mut image_overrides = BTreeMap::new();
         for slot in &self.ref_image_slots {
             if slot.selected_from_comfy_list && !slot.filename.trim().is_empty() {
                 let key = prompt_slot_key(&slot.node_id, &slot.field_name);
-                image_overrides.insert(key, slot.filename.trim().to_string());
+                let ft = if slot.folder_type.is_empty() {
+                    None
+                } else {
+                    Some(slot.folder_type.clone())
+                };
+                image_overrides.insert(
+                    key,
+                    ImageOverride {
+                        filename: slot.filename.trim().to_string(),
+                        folder_type: ft,
+                    },
+                );
             }
         }
         if !image_overrides.is_empty() {
@@ -1420,6 +1444,7 @@ impl ComfyPromptStudioApp {
                 AppEvent::ReferenceImageLoaded {
                     node_id,
                     filename,
+                    resolved_folder_type,
                     source_desc,
                     mime,
                     raw_bytes,
@@ -1429,6 +1454,9 @@ impl ComfyPromptStudioApp {
                         slot.loading = false;
                         slot.error = None;
                         slot.filename = filename;
+                        if let Some(ft) = resolved_folder_type {
+                            slot.folder_type = ft;
+                        }
                         slot.source_desc = source_desc;
                         slot.raw = Some((mime, raw_bytes));
                         slot.player.set_media(media);

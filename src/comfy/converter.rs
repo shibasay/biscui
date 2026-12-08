@@ -1609,17 +1609,27 @@ pub fn apply_overrides_to_api_prompt(
     Ok(api)
 }
 
-/// Apply image filename overrides (`"{node_id}:{field_name}" -> filename`) to an API prompt.
+/// Image override entry: target filename plus optional resolved ComfyUI folder type
+/// (`"input"`, `"output"`, `"temp"`) so nodes with a `source` / `folder_type` widget
+/// (such as `LoadImageWithMetadataNode`) stay consistent during validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageOverride {
+    pub filename: String,
+    pub folder_type: Option<String>,
+}
+
+/// Apply image filename (and matching `source`/`folder_type`) overrides
+/// (`"{node_id}:{field_name}" -> ImageOverride`) to an API prompt.
 pub fn apply_image_overrides_to_api_prompt(
     api_prompt: &Value,
-    image_overrides: &BTreeMap<String, String>,
+    image_overrides: &BTreeMap<String, ImageOverride>,
 ) -> Result<Value> {
     let mut api = api_prompt.clone();
     let obj = api
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("API prompt is not a JSON object"))?;
 
-    for (key, filename) in image_overrides {
+    for (key, ov) in image_overrides {
         let (node_id, field) = match key.split_once(':') {
             Some((n, f)) => (n, f),
             None => (key.as_str(), "image"),
@@ -1632,7 +1642,22 @@ pub fn apply_image_overrides_to_api_prompt(
         else {
             continue;
         };
-        inputs.insert(field.to_string(), Value::String(filename.clone()));
+        inputs.insert(field.to_string(), Value::String(ov.filename.clone()));
+
+        if let Some(ref ftype) = ov.folder_type {
+            if matches!(ftype.as_str(), "input" | "output" | "temp") {
+                for src_key in ["source", "folder_type", "type"] {
+                    let should_update = inputs
+                        .get(src_key)
+                        .and_then(Value::as_str)
+                        .map(|cur| matches!(cur, "input" | "output" | "temp"))
+                        .unwrap_or(false);
+                    if should_update {
+                        inputs.insert(src_key.to_string(), Value::String(ftype.clone()));
+                    }
+                }
+            }
+        }
     }
     Ok(api)
 }
@@ -2303,5 +2328,31 @@ mod tests {
         let pos2 = insp.node_summaries.iter().position(|n| n.node_id == "2").unwrap();
         let pos15 = insp.node_summaries.iter().position(|n| n.node_id == "15").unwrap();
         assert!(pos1 < pos15 && pos2 < pos15);
+    }
+
+    #[test]
+    fn apply_image_overrides_syncs_source_field_for_load_image_with_metadata() {
+        let api = json!({
+            "97": {
+                "class_type": "LoadImageWithMetadataNode",
+                "inputs": {
+                    "source": "output",
+                    "subfolder": "(all)",
+                    "sort_by": "newest",
+                    "image": "old_out.png"
+                }
+            }
+        });
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "97:image".to_string(),
+            ImageOverride {
+                filename: "sub/new_in.jpg".to_string(),
+                folder_type: Some("input".to_string()),
+            },
+        );
+        let updated = apply_image_overrides_to_api_prompt(&api, &overrides).unwrap();
+        assert_eq!(updated["97"]["inputs"]["image"], json!("sub/new_in.jpg"));
+        assert_eq!(updated["97"]["inputs"]["source"], json!("input"));
     }
 }
