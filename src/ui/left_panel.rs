@@ -7,14 +7,15 @@ use crate::comfy::types::WorkflowNodeSummary;
 use crate::models::{PromptSlotRole, TargetPromptNode};
 
 pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: &mut egui::Ui) {
-    // Capture a stable inner width BEFORE entering ScrollArea / Group frames so inner widgets
-    // can never feedback-expand the SidePanel width.
-    let panel_inner_w = (ui.available_width() - 18.0).max(200.0);
+    // Capture a stable inner width with generous scrollbar/margin headroom BEFORE ScrollArea
+    // so no child widget can ever push the SidePanel wider.
+    let panel_inner_w = (ui.available_width() - 24.0).max(210.0);
 
     egui::ScrollArea::vertical()
         .id_salt("left_panel_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_width(panel_inner_w);
             ui.set_max_width(panel_inner_w);
             // ================================================================
             // 1. Reference Images Preview (Multiple nodes, connections, file list)
@@ -52,13 +53,14 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 let mut zoom_req: Option<String> = None;
 
                 let slot_count = app.ref_image_slots.len();
-                let thumb_max_h: f32 = if slot_count == 1 { 190.0 } else { 135.0 };
-                let card_content_w = (panel_inner_w - 18.0).max(160.0);
+                let preview_box_h: f32 = if slot_count == 1 { 184.0 } else { 132.0 };
+                let card_content_w = (panel_inner_w - 20.0).max(180.0);
 
                 for slot in &mut app.ref_image_slots {
                     egui::Frame::group(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
+                            ui.set_width(card_content_w);
                             ui.set_max_width(card_content_w);
                             ui.horizontal(|ui| {
                                 ui.strong(format!("{} (#{})", slot.title, slot.node_id));
@@ -126,40 +128,39 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                             let can_cycle = !filtered_files.is_empty()
                                 && (filtered_files.len() > 1 || cur_pos.is_none());
 
-                            // Fixed-bounds image preview row with left/right prev/next buttons.
-                            // (Never use `horizontal_centered` inside a vertical ScrollArea!)
+                            // Fixed-geometry letterbox preview row with left/right prev/next buttons.
+                            // Height is ALWAYS `preview_box_h` (never collapses during loading or aspect changes)
+                            // so arrow buttons and widgets below never jitter.
                             let nav_btn_w = 24.0_f32;
                             let show_nav = !slot.available_files.is_empty();
+                            let gap = 6.0_f32;
                             let center_w = if show_nav {
-                                (card_content_w - nav_btn_w * 2.0 - 20.0).max(80.0)
+                                (card_content_w - nav_btn_w * 2.0 - gap * 2.0 - 4.0).max(80.0)
                             } else {
-                                card_content_w
+                                (card_content_w - 4.0).max(80.0)
                             };
 
-                            // Pre-fetch texture and compute exact fitted height so the row is compact.
+                            // Keep displaying the previous texture while loading the next image (no flicker).
                             let tex_info: Option<(egui::TextureId, [usize; 2], egui::Vec2)> =
-                                if slot.loading {
-                                    None
-                                } else {
-                                    slot.player.update_and_texture(ctx).map(|tex| {
-                                        let sz = tex.size();
-                                        let ts = tex.size_vec2();
-                                        let scale = (center_w / ts.x.max(1.0))
-                                            .min(thumb_max_h / ts.y.max(1.0))
-                                            .min(1.0);
-                                        (tex.id(), sz, ts * scale)
-                                    })
-                                };
+                                slot.player.update_and_texture(ctx).map(|tex| {
+                                    let sz = tex.size();
+                                    let ts = tex.size_vec2();
+                                    let inner_max_w = (center_w - 6.0).max(16.0);
+                                    let inner_max_h = (preview_box_h - 6.0).max(16.0);
+                                    let scale = (inner_max_w / ts.x.max(1.0))
+                                        .min(inner_max_h / ts.y.max(1.0))
+                                        .min(1.0);
+                                    (tex.id(), sz, ts * scale)
+                                });
 
-                            let row_h = tex_info
-                                .map(|(_, _, draw_sz)| draw_sz.y.clamp(56.0, thumb_max_h))
-                                .unwrap_or(56.0);
-                            let btn_h = row_h.clamp(36.0, 56.0);
+                            let btn_h = 48.0_f32;
 
                             ui.allocate_ui_with_layout(
-                                egui::vec2(card_content_w, row_h),
+                                egui::vec2(card_content_w, preview_box_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+
                                     if show_nav {
                                         if ui
                                             .add_enabled(
@@ -183,38 +184,79 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                         }
                                     }
 
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(center_w, row_h),
-                                        egui::Layout::centered_and_justified(
-                                            egui::Direction::TopDown,
-                                        ),
-                                        |ui| {
-                                            if slot.loading {
-                                                ui.horizontal(|ui| {
-                                                    ui.spinner();
-                                                    ui.label("読込中...");
-                                                });
-                                            } else if let Some((tex_id, _sz, draw_sz)) = tex_info {
-                                                ui.image((tex_id, draw_sz));
-                                            } else if let Some(ref err) = slot.error {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "読込失敗: {}",
-                                                            err
-                                                        ))
-                                                        .small()
-                                                        .color(egui::Color32::from_rgb(
-                                                            235, 110, 110,
-                                                        )),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            } else {
-                                                ui.weak("画像未設定");
-                                            }
-                                        },
+                                    // Fixed-size dark letterbox frame for the image
+                                    let (box_rect, _box_resp) = ui.allocate_exact_size(
+                                        egui::vec2(center_w, preview_box_h),
+                                        egui::Sense::hover(),
                                     );
+                                    let painter = ui.painter_at(box_rect);
+                                    painter.rect_filled(
+                                        box_rect,
+                                        4.0,
+                                        egui::Color32::from_rgb(24, 24, 28),
+                                    );
+                                    painter.rect_stroke(
+                                        box_rect,
+                                        4.0,
+                                        egui::Stroke::new(1.0, egui::Color32::from_gray(55)),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    if let Some((tex_id, _sz, draw_sz)) = tex_info {
+                                        let img_rect = egui::Rect::from_center_size(
+                                            box_rect.center(),
+                                            draw_sz,
+                                        );
+                                        painter.image(
+                                            tex_id,
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    } else if !slot.loading {
+                                        let msg = if let Some(ref err) = slot.error {
+                                            format!("読込失敗: {}", err)
+                                        } else {
+                                            "画像未設定".to_string()
+                                        };
+                                        let color = if slot.error.is_some() {
+                                            egui::Color32::from_rgb(235, 110, 110)
+                                        } else {
+                                            egui::Color32::from_gray(150)
+                                        };
+                                        ui.scope_builder(
+                                            egui::UiBuilder::new().max_rect(box_rect.shrink(6.0)),
+                                            |ui| {
+                                                ui.centered_and_justified(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(msg)
+                                                                .small()
+                                                                .color(color),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                            },
+                                        );
+                                    }
+
+                                    // Overlay subtle loading indicator in top-right corner without changing layout
+                                    if slot.loading {
+                                        let badge_rect = egui::Rect::from_min_size(
+                                            egui::pos2(box_rect.right() - 24.0, box_rect.top() + 4.0),
+                                            egui::vec2(20.0, 20.0),
+                                        );
+                                        ui.scope_builder(
+                                            egui::UiBuilder::new().max_rect(badge_rect),
+                                            |ui| {
+                                                ui.spinner();
+                                            },
+                                        );
+                                    }
 
                                     if show_nav {
                                         if ui
@@ -241,53 +283,66 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                 },
                             );
 
-                            // Metadata & zoom row
-                            if let Some((_, size, _)) = tex_info {
-                                ui.horizontal(|ui| {
-                                    let pos_str = match cur_pos {
+                            // Fixed-height metadata, filter count, and zoom row
+                            ui.horizontal(|ui| {
+                                let count_part = if !slot.available_files.is_empty() {
+                                    match cur_pos {
                                         Some(i) => format!("[{}/{}] ", i + 1, filtered_files.len()),
-                                        None => String::new(),
-                                    };
-                                    ui.weak(format!(
-                                        "{}{}x{} [{}]",
-                                        pos_str, size[0], size[1], slot.source_desc
-                                    ));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("拡大").clicked() {
-                                                zoom_req = Some(slot.node_id.clone());
-                                            }
-                                        },
-                                    );
-                                });
-                            }
+                                        None => format!("[0/{}] ", filtered_files.len()),
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                let dim_part = tex_info
+                                    .map(|(_, size, _)| {
+                                        format!("{}x{} [{}]", size[0], size[1], slot.source_desc)
+                                    })
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{}{}", count_part, dim_part))
+                                            .small()
+                                            .color(egui::Color32::from_gray(160)),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if tex_info.is_some() && ui.small_button("拡大").clicked() {
+                                            zoom_req = Some(slot.node_id.clone());
+                                        }
+                                    },
+                                );
+                            });
 
-                            // Always-visible filter box + filtered candidate dropdown (from `/object_info`)
+                            // Always-visible filter box (fixed geometry: clear button always occupies
+                            // fixed width so typing never shifts or expands the panel)
                             if !slot.available_files.is_empty() {
-                                let box_w = (card_content_w - 4.0).max(140.0);
+                                let box_w = (card_content_w - 8.0).max(140.0);
+                                let clear_btn_w = 24.0_f32;
+                                let filter_w = (box_w - clear_btn_w - 14.0).max(80.0);
                                 ui.horizontal(|ui| {
-                                    let count_text = if filter_q.is_empty() {
-                                        format!("{}件", filtered_files.len())
-                                    } else {
-                                        format!("{}/{}件", filtered_files.len(), slot.available_files.len())
-                                    };
-                                    let clear_w = if slot.file_filter.is_empty() { 0.0 } else { 24.0 };
-                                    let filter_w = (box_w - 72.0 - clear_w).max(80.0);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut slot.file_filter)
-                                            .hint_text("フィルタ (ファイル名絞り込み)...")
+                                            .hint_text(format!(
+                                                "フィルタ ({}件中 {}件一致)...",
+                                                slot.available_files.len(),
+                                                filtered_files.len()
+                                            ))
                                             .desired_width(filter_w),
                                     );
-                                    if !slot.file_filter.is_empty()
-                                        && ui
-                                            .small_button("×")
-                                            .on_hover_text("フィルタをクリア")
-                                            .clicked()
+                                    if ui
+                                        .add_enabled(
+                                            !slot.file_filter.is_empty(),
+                                            egui::Button::new("×")
+                                                .min_size(egui::vec2(clear_btn_w, 20.0)),
+                                        )
+                                        .on_hover_text("フィルタをクリア")
+                                        .clicked()
                                     {
                                         slot.file_filter.clear();
                                     }
-                                    ui.weak(count_text);
                                 });
 
                                 let selected_display = if slot.filename.is_empty() {
@@ -329,7 +384,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
 
                             // Manual path / filename bar + direct local file picker
                             ui.horizontal(|ui| {
-                                let manual_w = (card_content_w - 108.0).max(70.0);
+                                let manual_w = (card_content_w - 118.0).max(70.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut slot.filename)
                                         .hint_text("ファイル名 または ローカル画像パス...")

@@ -1680,7 +1680,7 @@ impl eframe::App for ComfyPromptStudioApp {
         egui::SidePanel::left("left_workflow_panel")
             .resizable(true)
             .default_width(340.0)
-            .min_width(250.0)
+            .width_range(260.0..=620.0)
             .show(ctx, |ui| {
                 ui::left_panel::show_left_panel(self, ctx, ui);
             });
@@ -1689,7 +1689,7 @@ impl eframe::App for ComfyPromptStudioApp {
         egui::SidePanel::right("right_execution_panel")
             .resizable(true)
             .default_width(470.0)
-            .min_width(340.0)
+            .width_range(340.0..=780.0)
             .show(ctx, |ui| {
                 ui::right_panel::show_right_panel(self, ctx, ui);
             });

@@ -5,7 +5,6 @@ use eframe::egui;
 use crate::app::{prompt_slot_key, ComfyPromptStudioApp};
 use crate::media::{open_in_explorer, open_with_system_viewer};
 use crate::models::SeedMode;
-use crate::ui::draw_fitted_texture;
 
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
@@ -283,10 +282,33 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
 
     let controls_h = if is_animated { 68.0 } else { 34.0 };
     let preview_h = (ui.available_height() - controls_h).max(120.0);
-    let preview_w = ui.available_width().max(120.0);
+    let preview_w = (ui.available_width() - 4.0).max(120.0);
 
+    // Fixed letterbox frame so switching previews or resizing never jitters controls below.
+    let (box_rect, _) =
+        ui.allocate_exact_size(egui::vec2(preview_w, preview_h), egui::Sense::hover());
+    let painter = ui.painter_at(box_rect);
+    painter.rect_filled(box_rect, 4.0, egui::Color32::from_rgb(24, 24, 28));
+    painter.rect_stroke(
+        box_rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(55)),
+        egui::StrokeKind::Inside,
+    );
     if let Some(tex) = app.result_player.update_and_texture(ctx) {
-        draw_fitted_texture(ui, tex, egui::vec2(preview_w, preview_h));
+        let ts = tex.size_vec2();
+        if ts.x > 0.0 && ts.y > 0.0 {
+            let max_w = (preview_w - 8.0).max(16.0);
+            let max_h = (preview_h - 8.0).max(16.0);
+            let scale = (max_w / ts.x).min(max_h / ts.y).min(1.0);
+            let img_rect = egui::Rect::from_center_size(box_rect.center(), ts * scale);
+            painter.image(
+                tex.id(),
+                img_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
     }
 
     // Video / animation playback controls
