@@ -621,7 +621,7 @@ impl ComfyPromptStudioApp {
 
         self.rt.spawn(async move {
             let fetch_result: Result<(Vec<u8>, String, Option<PathBuf>, Option<String>), String> = async {
-                // 1) Direct local file path (e.g. `F:\images\ref.png`)
+                // 1) Direct local file path (e.g. `C:\images\ref.png`)
                 let direct_path = PathBuf::from(&trimmed);
                 if direct_path.is_file() {
                     let p = direct_path.clone();

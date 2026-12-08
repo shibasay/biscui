@@ -51,19 +51,17 @@ ComfyUI のノード配線画面を開かずに、保存済みワークフロー
 
 ### ビルドとテスト
 
-PowerShell またはコマンドプロンプトで MSVC 環境を初期化してから `cargo` を実行します。
+**x64 Native Tools Command Prompt for VS**（または `vcvars64.bat` で MSVC x64 環境を初期化したシェル）から `cargo` を実行します。
 
 ```bat
-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" > nul
-
 REM テスト実行（合成ワークフロー＆ローカルモックサーバのみ使用）
-cargo test --offline -j 8
+cargo test
 
 REM 高速開発ビルド -> target\fast-release\biscui.exe
-cargo build --profile fast-release -j 8
+cargo build --profile fast-release
 
 REM フル最適化リリースビルド -> target\release\biscui.exe
-cargo build --release -j 8
+cargo build --release
 ```
 
 ---

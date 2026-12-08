@@ -5,13 +5,11 @@
 - All tests MUST use synthetic sample workflow JSON fixtures created inside unit/integration tests and local ephemeral mock servers.
 
 ## Windows Rust Build & Test Commands
-- Before running `cargo`, initialize the MSVC x64 toolchain in `cmd.exe` or PowerShell:
-  `call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" > nul`
-- Standard dev/test build profile: `cargo build --profile fast-release -j 8` (`target/fast-release/biscui.exe`)
-- Full release build profile: `cargo build --release -j 8` (`target/release/biscui.exe`)
-- Running tests: `cargo test --offline -j 8` (or `cargo test -j 8` if dependencies are already cached; avoid unnecessary network calls)
-- Targeted module tests: `cargo test --offline -j 8 <module_filter>`
-- Always keep parallelism at `-j 8` (`.cargo/config.toml` also sets `jobs = 8`).
+- Before running `cargo`, initialize the MSVC x64 toolchain (via `x64 Native Tools Command Prompt for VS` or `vcvars64.bat` from your Visual Studio Build Tools installation).
+- Standard dev/test build profile: `cargo build --profile fast-release` (`target/fast-release/biscui.exe`)
+- Full release build profile: `cargo build --release` (`target/release/biscui.exe`)
+- Running tests: `cargo test --offline` (or `cargo test` if dependencies need fetching)
+- Targeted module tests: `cargo test --offline <module_filter>`
 
 ## Architecture Overview
 - `src/models.rs`: Shared domain types, settings, workflow metadata, saved prompts, chat messages.

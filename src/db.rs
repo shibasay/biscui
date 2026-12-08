@@ -594,7 +594,7 @@ mod tests {
         settings.auto_unload_llm_before_comfy = false;
         settings.auto_free_comfy_before_llm = true;
         settings.show_reasoning_content = true;
-        settings.comfy_output_dir_hint = "F:/Outputs".to_string();
+        settings.comfy_output_dir_hint = "C:/Outputs".to_string();
         db.save_settings(&settings).unwrap();
 
         let reloaded = db.load_settings().unwrap();

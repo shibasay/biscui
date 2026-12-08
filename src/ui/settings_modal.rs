@@ -41,7 +41,7 @@ pub fn show_settings_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) 
                                 egui::TextEdit::singleline(
                                     &mut app.settings_draft.comfy_input_dir_hint,
                                 )
-                                .hint_text("例: F:\\ComfyUI\\input (ローカル直接参照用)")
+                                .hint_text("例: C:\\ComfyUI\\input (ローカル直接参照用)")
                                 .desired_width(field_w),
                             );
                             ui.end_row();
@@ -51,7 +51,7 @@ pub fn show_settings_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) 
                                 egui::TextEdit::singleline(
                                     &mut app.settings_draft.comfy_output_dir_hint,
                                 )
-                                .hint_text("例: F:\\ComfyUI\\output")
+                                .hint_text("例: C:\\ComfyUI\\output")
                                 .desired_width(field_w),
                             );
                             ui.end_row();

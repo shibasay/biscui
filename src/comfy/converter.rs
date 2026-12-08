@@ -2891,7 +2891,7 @@ mod tests {
                 // 2) Object-shaped widgets_values where "folder_type": "input" sorts before "image"
                 {"id": 2, "type": "LoadImage", "title": "Ref B", "widgets_values": {"folder_type": "input", "image": "sub/pose.webp"}},
                 // 3) Full local Windows path
-                {"id": 3, "type": "LoadImageFromPath", "title": "Local Ref", "widgets_values": ["F:\\images\\ref_local.png"]},
+                {"id": 3, "type": "LoadImageFromPath", "title": "Local Ref", "widgets_values": ["C:\\images\\ref_local.png"]},
                 // 4) Linked from PrimitiveString
                 {"id": 4, "type": "PrimitiveString", "widgets_values": ["C:\\data\\linked_ref.jpg"]},
                 {"id": 5, "type": "LoadImageFromPath", "title": "Linked Ref", "inputs": [{"name": "image_path", "type": "STRING", "link": 10}], "widgets_values": [""]},
@@ -2908,7 +2908,7 @@ mod tests {
         assert_eq!(insp.image_nodes[0].current_filename, "hero.png");
         assert_eq!(insp.image_nodes[0].folder_type, "input");
         assert_eq!(insp.image_nodes[1].current_filename, "sub/pose.webp");
-        assert_eq!(insp.image_nodes[2].current_filename, "F:\\images\\ref_local.png");
+        assert_eq!(insp.image_nodes[2].current_filename, "C:\\images\\ref_local.png");
         assert_eq!(insp.image_nodes[3].current_filename, "C:\\data\\linked_ref.jpg");
         assert_eq!(insp.image_nodes[4].current_filename, "fallback_pic.png");
         assert_eq!(insp.image_nodes[4].folder_type, "output");
@@ -2942,9 +2942,9 @@ mod tests {
                 "input": {
                     "required": {
                         "source": [["input", "output"], {"default": "input"}],
-                        "subfolder": [["(all)", "(root)", "h3_edit"], {"default": "(all)"}],
+                        "subfolder": [["(all)", "(root)", "sub_dir"], {"default": "(all)"}],
                         "sort_by": [["newest", "oldest"], {"default": "newest"}],
-                        "image": [["p_01.jpg", "h3_edit/p_02.jpg"], {"image_upload": true}]
+                        "image": [["p_01.jpg", "sub_dir/p_02.jpg"], {"image_upload": true}]
                     }
                 },
                 "input_order": { "required": ["source", "subfolder", "sort_by", "image"] }
@@ -2969,13 +2969,13 @@ mod tests {
                     "id": 12,
                     "type": "LoadImageWithMetadataNode",
                     "title": "Load Image With Metadata (subfolder)",
-                    "widgets_values": ["output", "h3_edit", "newest", "h3_edit/p_02.jpg", "image"]
+                    "widgets_values": ["output", "sub_dir", "newest", "sub_dir/p_02.jpg", "image"]
                 },
                 {
                     "id": 13,
                     "type": "LoadImageWithMetadataNode",
                     "title": "Load Image With Metadata (nested same-name dir)",
-                    "widgets_values": ["output", "h3_edit", "newest", "h3_edit/h3_edit/p_03.jpg", "image"]
+                    "widgets_values": ["output", "sub_dir", "newest", "sub_dir/sub_dir/p_03.jpg", "image"]
                 }
             ],
             "links": []
@@ -2991,10 +2991,10 @@ mod tests {
         assert_eq!(insp.image_nodes[1].current_filename, "root_img.png");
 
         assert_eq!(insp.image_nodes[2].folder_type, "output");
-        assert_eq!(insp.image_nodes[2].current_filename, "h3_edit/p_02.jpg");
+        assert_eq!(insp.image_nodes[2].current_filename, "sub_dir/p_02.jpg");
 
         assert_eq!(insp.image_nodes[3].folder_type, "output");
-        assert_eq!(insp.image_nodes[3].current_filename, "h3_edit/h3_edit/p_03.jpg");
+        assert_eq!(insp.image_nodes[3].current_filename, "sub_dir/sub_dir/p_03.jpg");
     }
 
     #[test]
@@ -3172,7 +3172,7 @@ mod tests {
     #[test]
     fn convert_flattens_comfyui_native_subgraph_with_object_links_and_proxy_widgets() {
         let oi = basic_object_info();
-        let sg_uuid = "ee9340bd-2ecd-4b71-8a6a-04bbee1f5ad0";
+        let sg_uuid = "11111111-2222-3333-4444-555555555555";
         let ui = json!({
             "nodes": [
                 {
