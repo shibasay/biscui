@@ -172,6 +172,7 @@ pub enum AppEvent {
 
 pub struct ComfyPromptStudioApp {
     pub db: AppDb,
+    pub db_path: PathBuf,
     pub rt: tokio::runtime::Runtime,
     pub settings: AppSettings,
     pub tx: mpsc::UnboundedSender<AppEvent>,
@@ -231,8 +232,9 @@ pub struct ComfyPromptStudioApp {
     pub result_player: SingleMediaPlayer,
     pub last_output_filename: Option<String>,
 
-    // Settings modal & status banner
+    // Settings / About modals & status banner
     pub settings_open: bool,
+    pub about_open: bool,
     pub settings_draft: AppSettings,
     pub status_banner: Option<(String, bool)>,
     pub initial_refresh_done: bool,
@@ -260,6 +262,7 @@ impl ComfyPromptStudioApp {
 
         Self {
             db,
+            db_path,
             rt,
             settings_draft: settings.clone(),
             settings,
@@ -310,15 +313,16 @@ impl ComfyPromptStudioApp {
             result_player: SingleMediaPlayer::new("result_media_preview"),
             last_output_filename: None,
             settings_open: false,
+            about_open: false,
             status_banner: None,
             initial_refresh_done: false,
         }
     }
 
     pub fn preview_cache_dir() -> PathBuf {
-        ProjectDirs::from("com", "comfyui", "ComfyUIPromptStudio")
+        ProjectDirs::from("com", "biscui", "BISCUI")
             .map(|d| d.cache_dir().join("preview"))
-            .unwrap_or_else(|| std::env::temp_dir().join("comfyui_prompt_studio_preview"))
+            .unwrap_or_else(|| std::env::temp_dir().join("biscui_preview"))
     }
 
     pub fn refresh_preview_cache_stats(&mut self) {
@@ -1833,6 +1837,11 @@ impl eframe::App for ComfyPromptStudioApp {
         // Settings modal window
         if self.settings_open {
             ui::settings_modal::show_settings_modal(self, ctx);
+        }
+
+        // About modal window
+        if self.about_open {
+            ui::about_modal::show_about_modal(self, ctx);
         }
     }
 }

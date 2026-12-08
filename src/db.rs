@@ -22,11 +22,55 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
-/// Default SQLite database path, derived from `ProjectDirs` for ComfyUI Prompt Studio.
-pub fn default_db_path() -> PathBuf {
+/// Legacy SQLite database path from before the app was renamed to BISCUI.
+pub fn legacy_db_path() -> PathBuf {
     ProjectDirs::from("com", "comfyui", "ComfyUIPromptStudio")
         .map(|dirs| dirs.data_local_dir().join("comfyui_prompt_studio.db"))
         .unwrap_or_else(|| PathBuf::from("comfyui_prompt_studio.db"))
+}
+
+/// Copy a legacy SQLite database (plus optional `-wal` / `-shm` sidecar files)
+/// into `new_path` when `new_path` does not yet exist and `legacy_path` does.
+/// Keeps `legacy_path` intact as a backup.
+pub fn migrate_legacy_db_if_needed(legacy_path: &Path, new_path: &Path) -> bool {
+    if new_path.exists() || !legacy_path.is_file() {
+        return false;
+    }
+    if let Some(parent) = new_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    if fs::copy(legacy_path, new_path).is_err() {
+        return false;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut legacy_side = legacy_path.as_os_str().to_os_string();
+        legacy_side.push(suffix);
+        let legacy_side = PathBuf::from(legacy_side);
+        if legacy_side.is_file() {
+            let mut new_side = new_path.as_os_str().to_os_string();
+            new_side.push(suffix);
+            let _ = fs::copy(&legacy_side, PathBuf::from(new_side));
+        }
+    }
+    true
+}
+
+/// Default SQLite database path for BISCUI (auto-migrating any legacy DB on first launch).
+pub fn default_db_path() -> PathBuf {
+    let new_path = ProjectDirs::from("com", "biscui", "BISCUI")
+        .map(|dirs| dirs.data_local_dir().join("biscui.db"))
+        .unwrap_or_else(|| PathBuf::from("biscui.db"));
+    let legacy = legacy_db_path();
+    if migrate_legacy_db_if_needed(&legacy, &new_path) {
+        tracing::info!(
+            "Migrated legacy database from {:?} to {:?}",
+            legacy,
+            new_path
+        );
+    }
+    new_path
 }
 
 impl AppDb {
@@ -778,5 +822,29 @@ mod tests {
 
         assert!(!db.toggle_workflow_favorite("b.json").unwrap());
         assert!(db.list_favorite_workflow_paths().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_legacy_db_copies_existing_data_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy").join("comfyui_prompt_studio.db");
+        let new_path = dir.path().join("biscui").join("biscui.db");
+
+        {
+            let db = AppDb::open(&legacy).unwrap();
+            db.get_or_create_workflow("workflows/hero.json").unwrap();
+            db.toggle_workflow_favorite("workflows/hero.json").unwrap();
+        }
+
+        assert!(migrate_legacy_db_if_needed(&legacy, &new_path));
+        assert!(new_path.is_file());
+        assert!(legacy.is_file(), "legacy backup must remain untouched");
+
+        let migrated = AppDb::open(&new_path).unwrap();
+        let favs = migrated.list_favorite_workflow_paths().unwrap();
+        assert!(favs.contains("workflows/hero.json"));
+
+        // Second call is a no-op because destination already exists.
+        assert!(!migrate_legacy_db_if_needed(&legacy, &new_path));
     }
 }

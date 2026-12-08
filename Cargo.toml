@@ -2,7 +2,11 @@
 name = "comfyui_prompt_studio"
 version = "0.1.0"
 edition = "2021"
-description = "Windows native Rust GUI for ComfyUI prompt ideation, LLM chat (Strata), SQLite prompt management, and single media preview"
+description = "BISCUI - Bridge & Ideation Studio for ComfyUI"
+
+[[bin]]
+name = "biscui"
+path = "src/main.rs"
 
 [profile.fast-release]
 inherits = "release"

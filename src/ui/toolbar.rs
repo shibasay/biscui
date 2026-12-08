@@ -114,8 +114,16 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                     app.workflow_favorites_only = !app.workflow_favorites_only;
                 }
 
-                // Right-aligned memory & settings controls
+                // Right-aligned memory, settings & about controls
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("ℹ About")
+                        .on_hover_text("BISCUI - Bridge & Ideation Studio for ComfyUI について")
+                        .clicked()
+                    {
+                        app.about_open = true;
+                    }
+
                     if ui.button("⚙ 設定").clicked() {
                         app.settings_draft = app.settings.clone();
                         app.settings_open = true;
