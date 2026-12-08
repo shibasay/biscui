@@ -24,6 +24,45 @@ pub fn prompt_slot_key(node_id: &str, field_name: &str) -> String {
     format!("{}:{}", node_id, field_name)
 }
 
+/// Bounded BFS search for a filename (case-insensitive) inside a local directory.
+fn find_file_in_dir_bounded(
+    root: &Path,
+    target_filename: &str,
+    max_depth: usize,
+    max_entries: usize,
+) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let target_lower = target_filename.to_lowercase();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return None;
+            }
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.to_lowercase() == target_lower {
+                        return Some(path);
+                    }
+                }
+            } else if path.is_dir() && depth < max_depth {
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    None
+}
+
 /// Preview state for one image-input node in the currently loaded workflow.
 pub struct RefImageSlot {
     pub node_id: String,
@@ -479,11 +518,12 @@ impl ComfyPromptStudioApp {
 
         let comfy_url = self.settings.comfy_base_url.clone();
         let input_dir_hint = self.settings.comfy_input_dir_hint.trim().to_string();
+        let output_dir_hint = self.settings.comfy_output_dir_hint.trim().to_string();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            let fetch_result: Result<(Vec<u8>, String), String> = async {
+            let fetch_result: Result<(Vec<u8>, String, Option<PathBuf>), String> = async {
                 // 1) Direct local file path (e.g. `F:\images\ref.png`)
                 let direct_path = PathBuf::from(&trimmed);
                 if direct_path.is_file() {
@@ -492,69 +532,119 @@ impl ComfyPromptStudioApp {
                         .await
                         .map_err(|e| e.to_string())?
                         .map_err(|e| format!("ローカルファイル読込失敗 ({}): {}", trimmed, e))?;
-                    return Ok((bytes, "ローカル直接参照".to_string()));
+                    return Ok((bytes, "ローカル直接参照".to_string(), Some(direct_path)));
                 }
 
-                // 2) Configured ComfyUI input folder hint + relative path
-                if !input_dir_hint.is_empty() {
-                    let candidate = Path::new(&input_dir_hint).join(&trimmed);
-                    if candidate.is_file() {
-                        let p = candidate.clone();
-                        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p))
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .map_err(|e| format!("ローカル入力フォルダ読込失敗: {}", e))?;
-                        return Ok((bytes, "ComfyUI input フォルダ直接参照".to_string()));
+                // Strip optional leading folder prefix like `input/...`, `output/...`, `temp/...`
+                let norm_raw = trimmed.replace('\\', "/");
+                let norm_trim = norm_raw.trim_start_matches("./").trim_start_matches('/');
+                let (detected_type, rel_norm) = if let Some(rest) = norm_trim.strip_prefix("input/") {
+                    (Some("input".to_string()), rest.to_string())
+                } else if let Some(rest) = norm_trim.strip_prefix("output/") {
+                    (Some("output".to_string()), rest.to_string())
+                } else if let Some(rest) = norm_trim.strip_prefix("temp/") {
+                    (Some("temp".to_string()), rest.to_string())
+                } else {
+                    (None, norm_trim.to_string())
+                };
+
+                // 2) Direct local lookup under configured ComfyUI input/output hints
+                for (label, hint_dir) in [
+                    ("ComfyUI input フォルダ直接参照", &input_dir_hint),
+                    ("ComfyUI output フォルダ直接参照", &output_dir_hint),
+                ] {
+                    if hint_dir.is_empty() {
+                        continue;
+                    }
+                    for rel in [&rel_norm, &trimmed] {
+                        let candidate = Path::new(hint_dir).join(rel);
+                        if candidate.is_file() {
+                            let p = candidate.clone();
+                            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p))
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .map_err(|e| format!("ローカルフォルダ読込失敗: {}", e))?;
+                            return Ok((bytes, label.to_string(), Some(candidate)));
+                        }
                     }
                 }
 
-                // 3) ComfyUI HTTP `/view` endpoint
-                let norm = trimmed.replace('\\', "/");
-                let (subfolder, base_name) = match norm.rsplit_once('/') {
+                // 3) ComfyUI HTTP `/view`: try primary folder type, then fall back across input/output/temp
+                let (subfolder, base_name) = match rel_norm.rsplit_once('/') {
                     Some((sub, name)) => (sub.to_string(), name.to_string()),
-                    None => (String::new(), norm),
+                    None => (String::new(), rel_norm.clone()),
                 };
                 let client = ComfyClient::new(comfy_url);
-                let primary_type = if folder_type.is_empty() {
-                    "input".to_string()
-                } else {
-                    folder_type.clone()
-                };
-                match client
-                    .get_view_bytes(&base_name, &subfolder, &primary_type)
-                    .await
-                {
-                    Ok(bytes) => Ok((bytes, format!("ComfyUI /view ({})", primary_type))),
-                    Err(first_err) => {
-                        if primary_type != "input" {
-                            if let Ok(bytes) =
-                                client.get_view_bytes(&base_name, &subfolder, "input").await
-                            {
-                                return Ok((bytes, "ComfyUI /view (input)".to_string()));
-                            }
-                        }
-                        Err(first_err.to_string())
+                let primary_type = detected_type.unwrap_or_else(|| {
+                    if folder_type.is_empty() {
+                        "input".to_string()
+                    } else {
+                        folder_type.clone()
+                    }
+                });
+
+                let mut try_types: Vec<String> = vec![primary_type];
+                for fallback_t in ["input", "output", "temp"] {
+                    if !try_types.iter().any(|t| t == fallback_t) {
+                        try_types.push(fallback_t.to_string());
                     }
                 }
+
+                let mut last_err = String::new();
+                for ftype in &try_types {
+                    match client.get_view_bytes(&base_name, &subfolder, ftype).await {
+                        Ok(bytes) => {
+                            return Ok((bytes, format!("ComfyUI /view ({})", ftype), None));
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                        }
+                    }
+                }
+
+                // 4) Bounded recursive filename search under configured input/output hint directories
+                let hint_dirs: Vec<(String, PathBuf)> = [
+                    ("ComfyUI input サブフォルダ直接参照", &input_dir_hint),
+                    ("ComfyUI output サブフォルダ直接参照", &output_dir_hint),
+                ]
+                .into_iter()
+                .filter(|(_, d)| !d.is_empty())
+                .map(|(l, d)| (l.to_string(), PathBuf::from(d)))
+                .collect();
+
+                if !hint_dirs.is_empty() && !base_name.is_empty() {
+                    let target_name = base_name.clone();
+                    let found = tokio::task::spawn_blocking(move || {
+                        for (label, root) in hint_dirs {
+                            if let Some(p) = find_file_in_dir_bounded(&root, &target_name, 3, 5000) {
+                                if let Ok(bytes) = std::fs::read(&p) {
+                                    return Some((bytes, label, p));
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((bytes, label, p)) = found {
+                        return Ok((bytes, label, Some(p)));
+                    }
+                }
+
+                Err(format!(
+                    "{}（input/output/temp で未検出。設定画面で ComfyUI の input/output フォルダを指定するか「参照...」で直接指定できます）",
+                    last_err
+                ))
             }
             .await;
 
             match fetch_result {
-                Ok((bytes, source_desc)) => {
+                Ok((bytes, source_desc, local_opt)) => {
                     let mime = guess_image_mime(&trimmed, &bytes);
                     let raw_clone = bytes.clone();
                     let label = trimmed.clone();
-                    let local_opt = {
-                        let p = PathBuf::from(&trimmed);
-                        if p.is_file() {
-                            Some(p)
-                        } else if !input_dir_hint.is_empty() {
-                            let c = Path::new(&input_dir_hint).join(&trimmed);
-                            if c.is_file() { Some(c) } else { None }
-                        } else {
-                            None
-                        }
-                    };
                     let decoded = tokio::task::spawn_blocking(move || {
                         decode_media_bytes(label, &bytes, false, local_opt)
                     })

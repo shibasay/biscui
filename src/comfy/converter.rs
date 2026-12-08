@@ -43,12 +43,20 @@ const PROMPT_EXCLUDE_FIELDS: &[&str] = &[
     "control_net_name",
 ];
 
-/// Nodes that exist only in LiteGraph and must never appear in API output.
+/// Nodes that exist only in LiteGraph (frontend-only virtual widgets) and must
+/// never appear in ComfyUI backend API `/prompt` payloads.
 const FRONTEND_ONLY_CLASSES: &[&str] = &[
     "PrimitiveNode",
     "Reroute",
     "Note",
     "MarkdownNote",
+    "Fast Groups Bypasser (rgthree)",
+    "Fast Groups Muter (rgthree)",
+    "Fast Bypasser (rgthree)",
+    "Fast Muter (rgthree)",
+    "Fast Actions Button (rgthree)",
+    "Bookmark (rgthree)",
+    "Label (rgthree)",
 ];
 
 /// Returns true if `workflow` is already a ComfyUI API-format prompt map.
@@ -917,6 +925,13 @@ impl<'a> UiConverter<'a> {
     }
 
     fn build(&mut self) -> Result<Value> {
+        // Track which node IDs actually feed outputs into another node via links.
+        let referenced_origins: HashSet<String> = self
+            .links
+            .values()
+            .map(|l| l.origin.clone())
+            .collect();
+
         let mut result = Map::new();
         let node_count = self.nodes.len();
         for i in 0..node_count {
@@ -939,7 +954,21 @@ impl<'a> UiConverter<'a> {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| i.to_string());
 
-            if self.oi.get(class_type).is_none() {
+            if !self.oi.is_empty() && self.oi.get(class_type).is_none() {
+                let has_outgoing_links = referenced_origins.contains(&id);
+                let has_declared_outputs = node
+                    .get("outputs")
+                    .and_then(Value::as_array)
+                    .map(|arr| !arr.is_empty())
+                    .unwrap_or(false);
+                if !has_outgoing_links && !has_declared_outputs {
+                    // Frontend-only virtual UI widget (e.g. rgthree bypasser/muter/label/bookmark)
+                    // not registered on the ComfyUI backend: omit from API prompt.
+                    self.warnings.push(format!(
+                        "omitted frontend-only virtual node '{class_type}' (id {id})"
+                    ));
+                    continue;
+                }
                 self.warnings
                     .push(format!("unknown node '{class_type}' (id {id}) missing from object_info"));
             }
@@ -1626,5 +1655,26 @@ mod tests {
         assert_eq!(insp.image_nodes[3].current_filename, "C:\\data\\linked_ref.jpg");
         assert_eq!(insp.image_nodes[4].current_filename, "fallback_pic.png");
         assert_eq!(insp.image_nodes[4].folder_type, "output");
+    }
+
+    #[test]
+    fn convert_omits_rgthree_fast_groups_bypasser_and_unknown_virtual_ui_nodes() {
+        let oi = basic_object_info();
+        let ui = json!({
+            "nodes": [
+                {"id": 1, "type": "CLIPTextEncode", "mode": 0, "widgets_values": ["hello"]},
+                {"id": 38, "type": "Fast Groups Bypasser (rgthree)", "mode": 0, "widgets_values": []},
+                {"id": 39, "type": "SomeOtherFrontendWidget", "mode": 0, "outputs": [], "widgets_values": ["label text"]},
+                {"id": 40, "type": "SaveImage", "mode": 4, "widgets_values": ["bypassed_by_group"]}
+            ],
+            "links": []
+        });
+        let (api, warnings) = convert_ui_to_api(&ui, &oi).unwrap();
+        let obj = api.as_object().unwrap();
+        assert!(obj.contains_key("1"));
+        assert!(!obj.contains_key("38"), "Fast Groups Bypasser must be omitted");
+        assert!(!obj.contains_key("39"), "output-less unknown UI widget must be omitted");
+        assert!(!obj.contains_key("40"), "bypassed node must be omitted");
+        assert!(warnings.iter().any(|w| w.contains("SomeOtherFrontendWidget")));
     }
 }
