@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
@@ -216,13 +216,15 @@ pub struct ComfyPromptStudioApp {
     pub llm_cancel_tx: Option<watch::Sender<bool>>,
     pub system_prompt_expanded: bool,
 
-    // Execution & single result preview state (Right pane)
+    // Execution queue & single result preview state (Right pane)
     pub client_id: String,
     pub ws_cancel_tx: Option<watch::Sender<bool>>,
     pub ws_connected: bool,
-    pub active_prompt_id: Option<String>,
-    pub pending_executed_outputs: Vec<OutputMediaRef>,
-    pub execution_running: bool,
+    pub pending_prompt_ids: VecDeque<String>,
+    pub running_prompt_id: Option<String>,
+    pub pending_outputs_by_prompt: HashMap<String, Vec<OutputMediaRef>>,
+    pub comfy_queue_remaining: usize,
+    pub submitting_count: usize,
     pub execution_node: Option<String>,
     pub execution_progress: Option<(u64, u64)>,
     pub execution_status: String,
@@ -297,9 +299,11 @@ impl ComfyPromptStudioApp {
             client_id: uuid::Uuid::new_v4().to_string(),
             ws_cancel_tx: None,
             ws_connected: false,
-            active_prompt_id: None,
-            pending_executed_outputs: Vec::new(),
-            execution_running: false,
+            pending_prompt_ids: VecDeque::new(),
+            running_prompt_id: None,
+            pending_outputs_by_prompt: HashMap::new(),
+            comfy_queue_remaining: 0,
+            submitting_count: 0,
             execution_node: None,
             execution_progress: None,
             execution_status: "待機中".to_string(),
@@ -1006,10 +1010,37 @@ impl ComfyPromptStudioApp {
         }
     }
 
-    pub fn run_comfy_workflow(&mut self, ctx: &egui::Context) {
-        if self.execution_running {
-            return;
+    pub fn has_active_or_queued_jobs(&self) -> bool {
+        self.running_prompt_id.is_some()
+            || !self.pending_prompt_ids.is_empty()
+            || self.comfy_queue_remaining > 0
+            || self.submitting_count > 0
+    }
+
+    pub fn queued_display_count(&self) -> usize {
+        self.comfy_queue_remaining
+            .max(self.pending_prompt_ids.len())
+            + self.submitting_count
+    }
+
+    fn refresh_execution_status_label(&mut self) {
+        let q = self.queued_display_count();
+        if let Some(ref node) = self.execution_node {
+            if q > 1 {
+                self.execution_status = format!("実行中 (Node {} / 残キュー {}件)", node, q);
+            } else {
+                self.execution_status = format!("実行中 (Node {})", node);
+            }
+        } else if q > 0 {
+            self.execution_status = format!("キュー処理中 (残 {}件)", q);
+        } else if let Some(ref fname) = self.last_output_filename {
+            self.execution_status = format!("完了: {}", fname);
+        } else {
+            self.execution_status = "待機中".to_string();
         }
+    }
+
+    pub fn run_comfy_workflow(&mut self, ctx: &egui::Context) {
         let Some(wf) = self.current_workflow.clone() else {
             self.set_error("ワークフローが選択されていません。");
             return;
@@ -1088,15 +1119,18 @@ impl ComfyPromptStudioApp {
         }
 
         self.ensure_ws_connected(ctx);
-        self.execution_running = true;
-        self.execution_node = None;
-        self.execution_progress = None;
-        self.pending_executed_outputs.clear();
-        self.execution_status = if self.settings.auto_unload_llm_before_comfy {
-            "LLM アンロード中 → キュー投入待機...".to_string()
+        let already_busy = self.has_active_or_queued_jobs();
+        let should_unload_llm = self.settings.auto_unload_llm_before_comfy && !already_busy;
+        self.submitting_count += 1;
+        if !already_busy {
+            self.execution_status = if should_unload_llm {
+                "LLM アンロード中 → キュー投入待機...".to_string()
+            } else {
+                "ComfyUI キュー投入中...".to_string()
+            };
         } else {
-            "ComfyUI キュー投入中...".to_string()
-        };
+            self.refresh_execution_status_label();
+        }
 
         let settings = self.settings.clone();
         let comfy_client = ComfyClient::new(settings.comfy_base_url.clone());
@@ -1106,7 +1140,7 @@ impl ComfyPromptStudioApp {
 
         self.rt.spawn(async move {
             let mut unload_note = None;
-            if settings.auto_unload_llm_before_comfy {
+            if should_unload_llm {
                 let llm = LlmClient::new();
                 match llm.unload_model(&settings).await {
                     Ok(msg) => unload_note = Some(msg),
@@ -1520,49 +1554,80 @@ impl ComfyPromptStudioApp {
                     prompt_id,
                     unload_note,
                 } => {
-                    self.active_prompt_id = Some(prompt_id.clone());
-                    self.execution_status =
-                        format!("実行中 (prompt_id: {})", &prompt_id[..prompt_id.len().min(8)]);
+                    self.submitting_count = self.submitting_count.saturating_sub(1);
+                    if !self.pending_prompt_ids.contains(&prompt_id) {
+                        self.pending_prompt_ids.push_back(prompt_id.clone());
+                    }
+                    let q_count = self.queued_display_count();
+                    self.refresh_execution_status_label();
                     if let Some(note) = unload_note {
-                        self.set_info(format!("{} / キュー投入完了", note));
+                        self.set_info(format!(
+                            "{} / キューへ追加しました (待機・実行中 {}件)",
+                            note, q_count
+                        ));
                     } else {
-                        self.set_info("ComfyUI へキュー投入しました。");
+                        self.set_info(format!(
+                            "ComfyUI キューへ追加しました (ID: {} / 残 {}件)",
+                            &prompt_id[..prompt_id.len().min(8)],
+                            q_count
+                        ));
                     }
                 }
                 AppEvent::ComfyPromptSubmitError(e) => {
-                    self.execution_running = false;
-                    self.active_prompt_id = None;
-                    self.execution_status = "投入エラー".to_string();
+                    self.submitting_count = self.submitting_count.saturating_sub(1);
+                    self.refresh_execution_status_label();
                     self.set_error(format!("ComfyUI 実行投入エラー: {}", e));
                 }
                 AppEvent::ComfyInterruptFinished(res) => match res {
                     Ok(()) => {
-                        self.execution_running = false;
-                        self.execution_status = "中断しました".to_string();
-                        self.set_info("ComfyUI 実行を中断しました。");
+                        self.running_prompt_id = None;
+                        self.execution_node = None;
+                        self.execution_progress = None;
+                        self.refresh_execution_status_label();
+                        self.set_info("実行中の ComfyUI ジョブを中断しました。");
                     }
                     Err(e) => self.set_error(format!("中断に失敗: {}", e)),
                 },
                 AppEvent::ComfyWs(ws_ev) => match ws_ev {
-                    ComfyWsEvent::Status { .. } => {}
+                    ComfyWsEvent::Status { queue_remaining } => {
+                        self.comfy_queue_remaining = queue_remaining;
+                        if queue_remaining == 0 && self.running_prompt_id.is_none() {
+                            self.execution_node = None;
+                            self.execution_progress = None;
+                        }
+                        self.refresh_execution_status_label();
+                    }
                     ComfyWsEvent::ExecutionStart { prompt_id } => {
-                        if self.active_prompt_id.as_deref() == Some(&prompt_id) {
-                            self.execution_status = "実行開始...".to_string();
+                        if self.pending_prompt_ids.contains(&prompt_id) {
+                            self.running_prompt_id = Some(prompt_id);
+                            self.execution_progress = None;
+                            self.execution_node = None;
+                            self.refresh_execution_status_label();
                         }
                     }
                     ComfyWsEvent::Executing { prompt_id, node } => {
-                        if self.active_prompt_id.as_deref() == Some(&prompt_id) {
+                        let is_ours = self.pending_prompt_ids.contains(&prompt_id)
+                            || self.running_prompt_id.as_deref() == Some(&prompt_id);
+                        if is_ours {
                             match node {
                                 Some(node_id) => {
-                                    self.execution_node = Some(node_id.clone());
-                                    self.execution_status = format!("ノード {} 実行中...", node_id);
+                                    self.running_prompt_id = Some(prompt_id);
+                                    self.execution_node = Some(node_id);
+                                    self.refresh_execution_status_label();
                                 }
                                 None => {
-                                    self.execution_running = false;
+                                    // One queued job finished! Remove it and fetch its output to overwrite preview.
+                                    self.pending_prompt_ids.retain(|id| id != &prompt_id);
+                                    if self.running_prompt_id.as_deref() == Some(&prompt_id) {
+                                        self.running_prompt_id = None;
+                                    }
                                     self.execution_progress = None;
                                     self.execution_node = None;
+                                    let fb = self
+                                        .pending_outputs_by_prompt
+                                        .remove(&prompt_id)
+                                        .unwrap_or_default();
                                     self.execution_status = "完了・出力取得中...".to_string();
-                                    let fb = std::mem::take(&mut self.pending_executed_outputs);
                                     self.fetch_and_decode_latest_output(prompt_id, fb, ctx);
                                 }
                             }
@@ -1574,13 +1639,19 @@ impl ComfyPromptStudioApp {
                         value,
                         max,
                     } => {
-                        let matches_active = prompt_id.is_none()
-                            || prompt_id.as_deref() == self.active_prompt_id.as_deref();
-                        if matches_active && self.execution_running {
+                        let matches = match prompt_id.as_deref() {
+                            None => self.has_active_or_queued_jobs(),
+                            Some(pid) => {
+                                self.running_prompt_id.as_deref() == Some(pid)
+                                    || self.pending_prompt_ids.iter().any(|id| id == pid)
+                            }
+                        };
+                        if matches {
                             self.execution_progress = Some((value, max));
                             if let Some(n) = node {
                                 self.execution_node = Some(n);
                             }
+                            self.refresh_execution_status_label();
                         }
                     }
                     ComfyWsEvent::Executed {
@@ -1588,8 +1659,13 @@ impl ComfyPromptStudioApp {
                         outputs,
                         ..
                     } => {
-                        if self.active_prompt_id.as_deref() == Some(&prompt_id) {
-                            self.pending_executed_outputs.extend(outputs);
+                        if self.pending_prompt_ids.contains(&prompt_id)
+                            || self.running_prompt_id.as_deref() == Some(&prompt_id)
+                        {
+                            self.pending_outputs_by_prompt
+                                .entry(prompt_id)
+                                .or_default()
+                                .extend(outputs);
                         }
                     }
                     ComfyWsEvent::ExecutionError {
@@ -1598,22 +1674,39 @@ impl ComfyPromptStudioApp {
                         node_type,
                         exception_message,
                     } => {
-                        if self.active_prompt_id.as_deref() == Some(&prompt_id) {
-                            self.execution_running = false;
-                            self.execution_status = "実行エラー".to_string();
+                        if self.pending_prompt_ids.contains(&prompt_id)
+                            || self.running_prompt_id.as_deref() == Some(&prompt_id)
+                        {
+                            self.pending_prompt_ids.retain(|id| id != &prompt_id);
+                            self.pending_outputs_by_prompt.remove(&prompt_id);
+                            if self.running_prompt_id.as_deref() == Some(&prompt_id) {
+                                self.running_prompt_id = None;
+                            }
+                            self.execution_node = None;
+                            self.execution_progress = None;
+                            self.refresh_execution_status_label();
                             self.set_error(format!(
                                 "ComfyUI 実行エラー (Node {:?} {:?}): {}",
                                 node_id, node_type, exception_message
                             ));
                         }
                     }
-                    ComfyWsEvent::ExecutionInterrupted { .. } => {
-                        self.execution_running = false;
+                    ComfyWsEvent::ExecutionInterrupted { prompt_id } => {
+                        if let Some(pid) = prompt_id {
+                            self.pending_prompt_ids.retain(|id| id != &pid);
+                            self.pending_outputs_by_prompt.remove(&pid);
+                            if self.running_prompt_id.as_deref() == Some(&pid) {
+                                self.running_prompt_id = None;
+                            }
+                        } else {
+                            self.running_prompt_id = None;
+                        }
+                        self.execution_node = None;
                         self.execution_progress = None;
-                        self.execution_status = "中断".to_string();
+                        self.refresh_execution_status_label();
                     }
                     ComfyWsEvent::BinaryPreview { bytes } => {
-                        if self.execution_running {
+                        if self.has_active_or_queued_jobs() {
                             if let Ok(media) =
                                 decode_media_bytes("途中プレビュー".into(), &bytes, false, None)
                             {
@@ -1626,10 +1719,10 @@ impl ComfyPromptStudioApp {
                     self.ws_connected = false;
                 }
                 AppEvent::OutputMediaDecoded { media, filename } => {
-                    self.execution_status = format!("完了: {}", filename);
                     self.last_output_filename = Some(filename.clone());
                     self.result_player.set_media(media);
                     self.refresh_preview_cache_stats();
+                    self.refresh_execution_status_label();
                     self.set_info(format!("結果プレビューを更新しました: {}", filename));
                 }
                 AppEvent::OutputMediaError(e) => {

@@ -181,27 +181,34 @@ pub fn show_right_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui:
 
     ui.add_space(4.0);
 
-    // Run & Interrupt buttons + Progress
+    // Run (Queue) & Interrupt buttons + Progress
     ui.horizontal(|ui| {
-        let can_run = app.current_workflow.is_some() && !app.execution_running;
+        let is_busy = app.has_active_or_queued_jobs();
+        let can_run = app.current_workflow.is_some();
+        let run_label = if is_busy {
+            format!("▶ キューに追加 (残{})", app.queued_display_count())
+        } else {
+            "▶ ComfyUI で実行".to_string()
+        };
         let run_btn = egui::Button::new(
-            egui::RichText::new("▶ ComfyUI で実行")
+            egui::RichText::new(run_label)
                 .strong()
                 .color(egui::Color32::WHITE),
         )
         .fill(egui::Color32::from_rgb(46, 125, 86));
 
         let hover = if app.settings.auto_unload_llm_before_comfy {
-            "実行前に Strata/LLM を自動アンロードし、現在のプロンプトで ComfyUI を実行します"
+            "現在のプロンプト・選択画像で ComfyUI のキューへ投入します（初回は LLM を自動アンロード／実行中でも追加投入可能）"
         } else {
-            "現在のプロンプトで ComfyUI を実行します"
+            "現在のプロンプト・選択画像で ComfyUI のキューへ投入します（実行中でも追加投入可能）"
         };
         if ui.add_enabled(can_run, run_btn).on_hover_text(hover).clicked() {
             app.run_comfy_workflow(ctx);
         }
 
         if ui
-            .add_enabled(app.execution_running, egui::Button::new("■ 中断"))
+            .add_enabled(is_busy, egui::Button::new("■ 中断"))
+            .on_hover_text("現在実行中の ComfyUI ジョブを中断します (/interrupt)")
             .clicked()
         {
             app.interrupt_comfy(ctx);
