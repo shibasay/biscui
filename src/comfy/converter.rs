@@ -139,7 +139,7 @@ const IMAGE_PATH_FIELD_CANDIDATES: &[&str] = &[
     "url_or_path",
 ];
 
-const IMAGE_DIR_FIELD_CANDIDATES: &[&str] = &["directory", "folder", "dir", "subfolder"];
+const IMAGE_DIR_FIELD_CANDIDATES: &[&str] = &["directory", "folder", "dir"];
 
 const IMAGE_RESERVED_TOKENS: &[&str] = &[
     "input",
@@ -397,26 +397,13 @@ fn resolve_image_reference(
 
     if let Some(dir) = dir_prefix {
         if !clean_path.is_empty() && !is_absolute_local_path(&clean_path) {
-            let norm_dir = dir.replace('\\', "/");
-            let trimmed_dir = norm_dir.trim_matches('/');
-            let norm_file = clean_path.replace('\\', "/");
-            let trimmed_file = norm_file.trim_start_matches('/');
-            // Avoid duplicating subfolder when `image` already carries the relative path
-            // (e.g. `subfolder = "h3_edit"` and `image = "h3_edit/p_001.jpg"`).
-            let already_prefixed = !trimmed_dir.is_empty()
-                && (trimmed_file
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}/", trimmed_dir.to_ascii_lowercase()))
-                    || trimmed_file.eq_ignore_ascii_case(trimmed_dir));
-            if !trimmed_dir.is_empty() && !already_prefixed {
-                let sep = if dir.contains('\\') { "\\" } else { "/" };
-                clean_path = format!(
-                    "{}{}{}",
-                    dir.trim_end_matches(['/', '\\']),
-                    sep,
-                    clean_path.trim_start_matches(['/', '\\'])
-                );
-            }
+            let sep = if dir.contains('\\') { "\\" } else { "/" };
+            clean_path = format!(
+                "{}{}{}",
+                dir.trim_end_matches(['/', '\\']),
+                sep,
+                clean_path.trim_start_matches(['/', '\\'])
+            );
         }
     }
 
@@ -1736,13 +1723,19 @@ mod tests {
                     "type": "LoadImageWithMetadataNode",
                     "title": "Load Image With Metadata (subfolder)",
                     "widgets_values": ["output", "h3_edit", "newest", "h3_edit/p_02.jpg", "image"]
+                },
+                {
+                    "id": 13,
+                    "type": "LoadImageWithMetadataNode",
+                    "title": "Load Image With Metadata (nested same-name dir)",
+                    "widgets_values": ["output", "h3_edit", "newest", "h3_edit/h3_edit/p_03.jpg", "image"]
                 }
             ],
             "links": []
         });
 
         let insp = inspect_workflow(&ui, Some(&oi));
-        assert_eq!(insp.image_nodes.len(), 3);
+        assert_eq!(insp.image_nodes.len(), 4);
 
         assert_eq!(insp.image_nodes[0].folder_type, "output");
         assert_eq!(insp.image_nodes[0].current_filename, "p_01.jpg");
@@ -1752,5 +1745,8 @@ mod tests {
 
         assert_eq!(insp.image_nodes[2].folder_type, "output");
         assert_eq!(insp.image_nodes[2].current_filename, "h3_edit/p_02.jpg");
+
+        assert_eq!(insp.image_nodes[3].folder_type, "output");
+        assert_eq!(insp.image_nodes[3].current_filename, "h3_edit/h3_edit/p_03.jpg");
     }
 }
