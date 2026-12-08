@@ -5,13 +5,17 @@ use eframe::egui;
 use crate::app::{prompt_slot_key, ComfyPromptStudioApp};
 use crate::comfy::types::WorkflowNodeSummary;
 use crate::models::{PromptSlotRole, TargetPromptNode};
-use crate::ui::draw_fitted_texture;
 
 pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    // Capture a stable inner width BEFORE entering ScrollArea / Group frames so inner widgets
+    // can never feedback-expand the SidePanel width.
+    let panel_inner_w = (ui.available_width() - 18.0).max(200.0);
+
     egui::ScrollArea::vertical()
         .id_salt("left_panel_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(panel_inner_w);
             // ================================================================
             // 1. Reference Images Preview (Multiple nodes, connections, file list)
             // ================================================================
@@ -48,12 +52,14 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 let mut zoom_req: Option<String> = None;
 
                 let slot_count = app.ref_image_slots.len();
-                let thumb_max_h: f32 = if slot_count == 1 { 200.0 } else { 140.0 };
+                let thumb_max_h: f32 = if slot_count == 1 { 190.0 } else { 135.0 };
+                let card_content_w = (panel_inner_w - 18.0).max(160.0);
 
                 for slot in &mut app.ref_image_slots {
                     egui::Frame::group(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
+                            ui.set_max_width(card_content_w);
                             ui.horizontal(|ui| {
                                 ui.strong(format!("{} (#{})", slot.title, slot.node_id));
                                 if slot.selected_from_comfy_list {
@@ -76,7 +82,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                 );
                             });
 
-                            // Downstream connection ports (e.g. `→ ImageEdit (#15) . image1`)
+                            // Downstream connection ports (wrapped so long names never expand panel)
                             if !slot.downstream_connections.is_empty() {
                                 let conn_text = slot
                                     .downstream_connections
@@ -89,10 +95,13 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     })
                                     .collect::<Vec<_>>()
                                     .join(" / ");
-                                ui.label(
-                                    egui::RichText::new(format!("接続先: → {}", conn_text))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(120, 200, 245)),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("接続先: → {}", conn_text))
+                                            .small()
+                                            .color(egui::Color32::from_rgb(120, 200, 245)),
+                                    )
+                                    .wrap(),
                                 );
                             } else {
                                 ui.label(
@@ -117,97 +126,123 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                             let can_cycle = !filtered_files.is_empty()
                                 && (filtered_files.len() > 1 || cur_pos.is_none());
 
-                            // Image preview with left/right prev/next buttons
-                            let card_avail_w = ui.available_width().max(160.0);
+                            // Fixed-bounds image preview row with left/right prev/next buttons.
+                            // (Never use `horizontal_centered` inside a vertical ScrollArea!)
                             let nav_btn_w = 24.0_f32;
                             let show_nav = !slot.available_files.is_empty();
                             let center_w = if show_nav {
-                                (card_avail_w - nav_btn_w * 2.0 - 16.0).max(80.0)
+                                (card_content_w - nav_btn_w * 2.0 - 20.0).max(80.0)
                             } else {
-                                card_avail_w
+                                card_content_w
                             };
 
-                            let mut preview_dims: Option<[usize; 2]> = None;
+                            // Pre-fetch texture and compute exact fitted height so the row is compact.
+                            let tex_info: Option<(egui::TextureId, [usize; 2], egui::Vec2)> =
+                                if slot.loading {
+                                    None
+                                } else {
+                                    slot.player.update_and_texture(ctx).map(|tex| {
+                                        let sz = tex.size();
+                                        let ts = tex.size_vec2();
+                                        let scale = (center_w / ts.x.max(1.0))
+                                            .min(thumb_max_h / ts.y.max(1.0))
+                                            .min(1.0);
+                                        (tex.id(), sz, ts * scale)
+                                    })
+                                };
 
-                            ui.horizontal_centered(|ui| {
-                                if show_nav {
-                                    if ui
-                                        .add_enabled(
-                                            can_cycle,
-                                            egui::Button::new("◀")
-                                                .min_size(egui::vec2(nav_btn_w, 48.0)),
-                                        )
-                                        .on_hover_text("前の画像へ切替 (フィルタ対象内)")
-                                        .clicked()
-                                    {
-                                        let len = filtered_files.len();
-                                        let prev_idx = match cur_pos {
-                                            Some(i) => (i + len - 1) % len,
-                                            None => len - 1,
-                                        };
-                                        select_list_req = Some((
-                                            slot.node_id.clone(),
-                                            filtered_files[prev_idx].clone(),
-                                            slot.folder_type.clone(),
-                                        ));
-                                    }
-                                }
+                            let row_h = tex_info
+                                .map(|(_, _, draw_sz)| draw_sz.y.clamp(56.0, thumb_max_h))
+                                .unwrap_or(56.0);
+                            let btn_h = row_h.clamp(36.0, 56.0);
 
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(center_w, thumb_max_h.min(200.0)),
-                                    egui::Layout::top_down(egui::Align::Center),
-                                    |ui| {
-                                        if slot.loading {
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("画像を読み込み中...");
-                                            });
-                                        } else if let Some(tex) =
-                                            slot.player.update_and_texture(ctx)
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(card_content_w, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if show_nav {
+                                        if ui
+                                            .add_enabled(
+                                                can_cycle,
+                                                egui::Button::new("◀")
+                                                    .min_size(egui::vec2(nav_btn_w, btn_h)),
+                                            )
+                                            .on_hover_text("前の画像へ切替 (フィルタ対象内)")
+                                            .clicked()
                                         {
-                                            preview_dims = Some(tex.size());
-                                            draw_fitted_texture(
-                                                ui,
-                                                tex,
-                                                egui::vec2(center_w, thumb_max_h),
-                                            );
-                                        } else if let Some(ref err) = slot.error {
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(235, 110, 110),
-                                                format!("読込失敗: {}", err),
-                                            );
-                                        } else {
-                                            ui.weak("画像未設定");
+                                            let len = filtered_files.len();
+                                            let prev_idx = match cur_pos {
+                                                Some(i) => (i + len - 1) % len,
+                                                None => len - 1,
+                                            };
+                                            select_list_req = Some((
+                                                slot.node_id.clone(),
+                                                filtered_files[prev_idx].clone(),
+                                                slot.folder_type.clone(),
+                                            ));
                                         }
-                                    },
-                                );
-
-                                if show_nav {
-                                    if ui
-                                        .add_enabled(
-                                            can_cycle,
-                                            egui::Button::new("▶")
-                                                .min_size(egui::vec2(nav_btn_w, 48.0)),
-                                        )
-                                        .on_hover_text("次の画像へ切替 (フィルタ対象内)")
-                                        .clicked()
-                                    {
-                                        let len = filtered_files.len();
-                                        let next_idx = match cur_pos {
-                                            Some(i) => (i + 1) % len,
-                                            None => 0,
-                                        };
-                                        select_list_req = Some((
-                                            slot.node_id.clone(),
-                                            filtered_files[next_idx].clone(),
-                                            slot.folder_type.clone(),
-                                        ));
                                     }
-                                }
-                            });
+
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(center_w, row_h),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::TopDown,
+                                        ),
+                                        |ui| {
+                                            if slot.loading {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label("読込中...");
+                                                });
+                                            } else if let Some((tex_id, _sz, draw_sz)) = tex_info {
+                                                ui.image((tex_id, draw_sz));
+                                            } else if let Some(ref err) = slot.error {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "読込失敗: {}",
+                                                            err
+                                                        ))
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(
+                                                            235, 110, 110,
+                                                        )),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else {
+                                                ui.weak("画像未設定");
+                                            }
+                                        },
+                                    );
+
+                                    if show_nav {
+                                        if ui
+                                            .add_enabled(
+                                                can_cycle,
+                                                egui::Button::new("▶")
+                                                    .min_size(egui::vec2(nav_btn_w, btn_h)),
+                                            )
+                                            .on_hover_text("次の画像へ切替 (フィルタ対象内)")
+                                            .clicked()
+                                        {
+                                            let len = filtered_files.len();
+                                            let next_idx = match cur_pos {
+                                                Some(i) => (i + 1) % len,
+                                                None => 0,
+                                            };
+                                            select_list_req = Some((
+                                                slot.node_id.clone(),
+                                                filtered_files[next_idx].clone(),
+                                                slot.folder_type.clone(),
+                                            ));
+                                        }
+                                    }
+                                },
+                            );
 
                             // Metadata & zoom row
-                            if let Some(size) = preview_dims {
+                            if let Some((_, size, _)) = tex_info {
                                 ui.horizontal(|ui| {
                                     let pos_str = match cur_pos {
                                         Some(i) => format!("[{}/{}] ", i + 1, filtered_files.len()),
@@ -230,7 +265,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
 
                             // Always-visible filter box + filtered candidate dropdown (from `/object_info`)
                             if !slot.available_files.is_empty() {
-                                let box_w = card_avail_w.clamp(160.0, 420.0);
+                                let box_w = (card_content_w - 4.0).max(140.0);
                                 ui.horizontal(|ui| {
                                     let count_text = if filter_q.is_empty() {
                                         format!("{}件", filtered_files.len())
@@ -238,7 +273,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                         format!("{}/{}件", filtered_files.len(), slot.available_files.len())
                                     };
                                     let clear_w = if slot.file_filter.is_empty() { 0.0 } else { 24.0 };
-                                    let filter_w = (box_w - 68.0 - clear_w).max(90.0);
+                                    let filter_w = (box_w - 72.0 - clear_w).max(80.0);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut slot.file_filter)
                                             .hint_text("フィルタ (ファイル名絞り込み)...")
@@ -266,6 +301,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                 ))
                                 .width(box_w)
                                 .height(340.0)
+                                .truncate()
                                 .selected_text(selected_display)
                                 .show_ui(ui, |ui| {
                                     ui.set_max_width(box_w);
@@ -293,10 +329,11 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
 
                             // Manual path / filename bar + direct local file picker
                             ui.horizontal(|ui| {
+                                let manual_w = (card_content_w - 108.0).max(70.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut slot.filename)
                                         .hint_text("ファイル名 または ローカル画像パス...")
-                                        .desired_width((ui.available_width() - 102.0).max(80.0)),
+                                        .desired_width(manual_w),
                                 );
                                 if resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -534,10 +571,11 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
 
             let mut filter_changed = false;
             ui.horizontal(|ui| {
+                let search_w = (panel_inner_w - 44.0).max(100.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut app.prompt_search_query)
                         .hint_text("検索 (タイトル・メモ・タグ・英語)...")
-                        .desired_width(ui.available_width() - 42.0),
+                        .desired_width(search_w),
                 );
                 if search.changed() {
                     filter_changed = true;

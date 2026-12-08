@@ -52,6 +52,7 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                 egui::ComboBox::from_id_salt("toolbar_workflow_selector")
                     .width(260.0)
                     .height(460.0)
+                    .truncate()
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         if entries.is_empty() {
