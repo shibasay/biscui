@@ -457,11 +457,50 @@ pub fn extract_combo_options(
     Vec::new()
 }
 
-fn node_id_sort_key(id: &str) -> (u8, u64, String) {
-    match id.parse::<u64>() {
-        Ok(n) => (0, n, id.to_string()),
-        Err(_) => (1, 0, id.to_string()),
+fn node_id_sort_key(id: &str) -> (u8, Vec<u64>, String) {
+    let mut nums = Vec::new();
+    let mut all_num = true;
+    for part in id.split(':') {
+        if let Ok(n) = part.parse::<u64>() {
+            nums.push(n);
+        } else {
+            all_num = false;
+            break;
+        }
     }
+    if all_num && !nums.is_empty() {
+        (0, nums, id.to_string())
+    } else {
+        (1, Vec::new(), id.to_string())
+    }
+}
+
+/// Normalize a JSON node/link ID (`12`, `-10`, `"206:12"`) into a clean string
+/// without JSON quotes.
+fn value_id_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns true if `s` has standard 36-character UUID shape (`8-4-4-4-12` hex).
+fn looks_like_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Build downstream connection maps (per source node) and a topologically ordered
@@ -626,10 +665,14 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
         warnings: Vec::new(),
     };
 
-    if let Some(nodes) = workflow.get("nodes").and_then(Value::as_array) {
-        // Pre-convert UI workflow to API graph so we get accurately named widgets & resolved links.
+    if workflow.get("nodes").and_then(Value::as_array).is_some() {
+        // Flatten any ComfyUI native subgraphs (`definitions.subgraphs`) and
+        // pre-convert UI workflow to API graph so we get accurately named
+        // widgets, resolved links, and inner subgraph nodes.
         let empty_oi = ObjectInfoMap::new();
-        let converted_api = convert_ui_to_api(workflow, object_info.unwrap_or(&empty_oi))
+        let oi_ref = object_info.unwrap_or(&empty_oi);
+        let flattened = flatten_subgraphs(workflow, oi_ref);
+        let converted_api = convert_flattened_to_api(&flattened, oi_ref)
             .ok()
             .map(|(v, _)| v);
         let api_map = converted_api.as_ref().and_then(Value::as_object);
@@ -638,8 +681,8 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
         let mut image_ids: HashSet<String> = HashSet::new();
         let mut prompt_ids: HashSet<String> = HashSet::new();
 
-        // UI (LiteGraph) format.
-        for node in nodes {
+        // UI (LiteGraph) format (post subgraph flattening).
+        for node in &flattened.nodes {
             let Some(class_type) = node.get("type").and_then(Value::as_str) else {
                 inspection.warnings.push(format!(
                     "Node {:?} has no 'type'; skipped",
@@ -654,7 +697,7 @@ pub fn inspect_workflow(workflow: &Value, object_info: Option<&ObjectInfoMap>) -
             }
             let id = node
                 .get("id")
-                .map(|v| v.to_string())
+                .map(value_id_to_string)
                 .unwrap_or_else(|| "?".to_string());
             let title = node_title(class_type, node.get("title"));
             title_by_id.insert(id.clone(), title.clone());
@@ -983,6 +1026,786 @@ fn find_string_widget_fields(
 
 
 // ---------------------------------------------------------------------------
+// ComfyUI Native Subgraph Flattening (`definitions.subgraphs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct RawLink {
+    id: String,
+    origin_id: String,
+    origin_slot: usize,
+    target_id: String,
+    target_slot: usize,
+    link_type: Value,
+}
+
+/// Flattened LiteGraph UI graph after expanding ComfyUI native subgraphs.
+struct FlattenedUiGraph {
+    nodes: Vec<Value>,
+    links: Vec<RawLink>,
+    /// Promoted widget value overrides: `(flat_node_id, widget_name) -> value`.
+    widget_overrides: HashMap<(String, String), Value>,
+    warnings: Vec<String>,
+}
+
+/// Parse one LiteGraph link entry in either legacy array form
+/// `[id, origin_id, origin_slot, target_id, target_slot, type]` or modern
+/// ComfyUI/Subgraph object form `{id, origin_id, origin_slot, target_id, target_slot, type}`.
+fn parse_raw_link(link: &Value) -> Option<RawLink> {
+    if let Some(arr) = link.as_array() {
+        if arr.len() < 5 {
+            return None;
+        }
+        return Some(RawLink {
+            id: value_id_to_string(&arr[0]),
+            origin_id: value_id_to_string(&arr[1]),
+            origin_slot: as_usize(arr.get(2)),
+            target_id: value_id_to_string(&arr[3]),
+            target_slot: as_usize(arr.get(4)),
+            link_type: arr.get(5).cloned().unwrap_or(Value::Null),
+        });
+    }
+    if let Some(obj) = link.as_object() {
+        let id = value_id_to_string(obj.get("id")?);
+        let origin_id = value_id_to_string(obj.get("origin_id")?);
+        let origin_slot = as_usize(obj.get("origin_slot"));
+        let target_id = value_id_to_string(obj.get("target_id")?);
+        let target_slot = as_usize(obj.get("target_slot"));
+        let link_type = obj.get("type").cloned().unwrap_or(Value::Null);
+        return Some(RawLink {
+            id,
+            origin_id,
+            origin_slot,
+            target_id,
+            target_slot,
+            link_type,
+        });
+    }
+    None
+}
+
+/// Parse the `links` container (array or object map) from a workflow or subgraph.
+fn parse_raw_links(container: Option<&Value>) -> Vec<RawLink> {
+    let mut out = Vec::new();
+    match container {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(l) = parse_raw_link(item) {
+                    out.push(l);
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (_, item) in map {
+                if let Some(l) = parse_raw_link(item) {
+                    out.push(l);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Collect all ComfyUI subgraph definitions (`definitions.subgraphs`) recursively.
+fn collect_subgraph_defs(root: &Value, defs: &mut HashMap<String, Value>) {
+    let Some(subgraphs) = root
+        .get("definitions")
+        .and_then(|d| d.get("subgraphs"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for sg in subgraphs {
+        if let Some(id) = sg.get("id").map(value_id_to_string) {
+            if !id.is_empty() {
+                defs.entry(id).or_insert_with(|| sg.clone());
+                collect_subgraph_defs(sg, defs);
+            }
+        }
+    }
+}
+
+/// Collect link IDs referenced by a subgraph boundary input/output slot
+/// (`linkIds: [...]`, `links: [...]`, or `link: ...`).
+fn slot_link_ids(slot_obj: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for key in ["linkIds", "links"] {
+        if let Some(arr) = slot_obj.get(key).and_then(Value::as_array) {
+            for v in arr {
+                if !v.is_null() {
+                    ids.push(value_id_to_string(v));
+                }
+            }
+        }
+    }
+    if let Some(v) = slot_obj.get("link") {
+        if !v.is_null() {
+            ids.push(value_id_to_string(v));
+        }
+    }
+    ids
+}
+
+/// Check if the next entry in a positional `widgets_values` array is a
+/// LiteGraph UI-only trailing widget (`control_after_generate` or `"image"`).
+fn is_trailing_ui_widget_entry(
+    oi: &ObjectInfoMap,
+    class_type: Option<&str>,
+    widget_name: &str,
+    next_val: &Value,
+) -> bool {
+    let name_seed_like = widget_name == "seed" || widget_name == "noise_seed";
+    let spec = class_type
+        .and_then(|ct| oi.get(ct))
+        .and_then(|info| lookup_input_spec(info, widget_name));
+    let cfg_obj = spec
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(1))
+        .and_then(Value::as_object);
+    let ctrl_cfg = cfg_obj
+        .and_then(|cfg| cfg.get("control_after_generate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let img_upload = cfg_obj
+        .and_then(|cfg| cfg.get("image_upload"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_ctrl = next_val
+        .as_str()
+        .map(|s| CONTROL_STRINGS.contains(&s))
+        .unwrap_or(false);
+    (is_ctrl && (name_seed_like || ctrl_cfg))
+        || (img_upload && next_val.as_str() == Some("image"))
+}
+
+struct SubgraphExpansionCtx {
+    subgraph_def: Value,
+    input_node_id: String,
+    output_node_id: String,
+    inner_links: Vec<RawLink>,
+    inner_links_by_id: HashMap<String, RawLink>,
+    inner_link_to_input_slot: HashMap<String, usize>,
+    outer_input_sources: Vec<Option<(String, usize)>>,
+}
+
+/// Follow `output_remap` through chained or pass-through subgraphs (with cycle guard).
+fn resolve_remapped_origin(
+    origin: &str,
+    slot: usize,
+    output_remap: &HashMap<(String, usize), Option<(String, usize)>>,
+) -> Option<(String, usize)> {
+    let mut cur = (origin.to_string(), slot);
+    let mut visited = HashSet::new();
+    while let Some(mapped) = output_remap.get(&cur) {
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        match mapped {
+            Some(next) => cur = next.clone(),
+            None => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Find inner `(target_node_id, target_input_name, target_class_type)` pairs fed
+/// by a subgraph's `inputNode` slot index `in_slot`.
+fn inner_targets_for_input_slot(
+    ctx: &SubgraphExpansionCtx,
+    in_slot: usize,
+) -> Vec<(String, String, Option<String>)> {
+    let Some(inner_nodes) = ctx.subgraph_def.get("nodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let inner_node_by_id: HashMap<String, &Value> = inner_nodes
+        .iter()
+        .filter_map(|n| Some((value_id_to_string(n.get("id")?), n)))
+        .collect();
+
+    let mut targets = Vec::new();
+    for il in &ctx.inner_links {
+        if il.origin_id != ctx.input_node_id {
+            continue;
+        }
+        let slot_idx = ctx
+            .inner_link_to_input_slot
+            .get(&il.id)
+            .copied()
+            .unwrap_or(il.origin_slot);
+        if slot_idx != in_slot || il.target_id == ctx.output_node_id {
+            continue;
+        }
+        if let Some(tnode) = inner_node_by_id.get(&il.target_id) {
+            let t_class = tnode.get("type").and_then(Value::as_str).map(String::from);
+            let input_name = tnode
+                .get("inputs")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|inp| {
+                            inp.get("link")
+                                .filter(|v| !v.is_null())
+                                .map(value_id_to_string)
+                                .as_deref()
+                                == Some(il.id.as_str())
+                        })
+                        .or_else(|| arr.get(il.target_slot))
+                })
+                .and_then(|inp| inp.get("name"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            if let Some(name) = input_name {
+                targets.push((il.target_id.clone(), name, t_class));
+            }
+        }
+    }
+    targets
+}
+
+/// Find the subgraph `inputs` slot index matching a boundary widget name.
+fn find_subgraph_input_slot_by_name(sg_def: &Value, name: &str) -> Option<usize> {
+    sg_def
+        .get("inputs")
+        .and_then(Value::as_array)?
+        .iter()
+        .position(|inp| inp.get("name").and_then(Value::as_str) == Some(name))
+}
+
+/// Flatten all ComfyUI native subgraphs (`definitions.subgraphs`) iteratively
+/// into a single flat UI graph of concrete nodes and links.
+fn flatten_subgraphs(ui_workflow: &Value, oi: &ObjectInfoMap) -> FlattenedUiGraph {
+    let mut cur_nodes: Vec<Value> = ui_workflow
+        .get("nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut cur_links: Vec<RawLink> = parse_raw_links(ui_workflow.get("links"));
+    let mut widget_overrides: HashMap<(String, String), Value> = HashMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let mut subgraph_defs: HashMap<String, Value> = HashMap::new();
+    collect_subgraph_defs(ui_workflow, &mut subgraph_defs);
+    if subgraph_defs.is_empty() {
+        return FlattenedUiGraph {
+            nodes: cur_nodes,
+            links: cur_links,
+            widget_overrides,
+            warnings,
+        };
+    }
+
+    let mut next_link_id: u64 = cur_links
+        .iter()
+        .filter_map(|l| l.id.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(100_000);
+
+    const MAX_SUBGRAPH_DEPTH: usize = 16;
+
+    for depth in 0..MAX_SUBGRAPH_DEPTH {
+        let mut expanded_ids: HashSet<String> = HashSet::new();
+        for n in &cur_nodes {
+            let mode = n.get("mode").and_then(Value::as_i64).unwrap_or(0);
+            if mode == 2 || mode == 4 {
+                continue;
+            }
+            if let Some(ct) = n.get("type").and_then(Value::as_str) {
+                if subgraph_defs.contains_key(ct) {
+                    if let Some(id_val) = n.get("id") {
+                        expanded_ids.insert(value_id_to_string(id_val));
+                    }
+                }
+            }
+        }
+        if expanded_ids.is_empty() {
+            break;
+        }
+        if depth + 1 == MAX_SUBGRAPH_DEPTH {
+            warnings.push(
+                "maximum subgraph nesting depth reached; remaining nested subgraphs left unexpanded"
+                    .to_string(),
+            );
+            break;
+        }
+
+        let cur_links_by_id: HashMap<String, RawLink> = cur_links
+            .iter()
+            .map(|l| (l.id.clone(), l.clone()))
+            .collect();
+
+        // Phase A: inspect every active subgraph instance at this level and
+        // build the output remap table `(outer_id, out_slot) -> inner_origin`.
+        let mut contexts: HashMap<String, SubgraphExpansionCtx> = HashMap::new();
+        let mut output_remap: HashMap<(String, usize), Option<(String, usize)>> = HashMap::new();
+
+        for node in &cur_nodes {
+            let Some(outer_id) = node.get("id").map(value_id_to_string) else {
+                continue;
+            };
+            if !expanded_ids.contains(&outer_id) {
+                continue;
+            }
+            let Some(sg_id) = node.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(sg_def) = subgraph_defs.get(sg_id).cloned() else {
+                continue;
+            };
+
+            let input_node_id = sg_def
+                .get("inputNode")
+                .and_then(|n| n.get("id"))
+                .map(value_id_to_string)
+                .unwrap_or_else(|| "-10".to_string());
+            let output_node_id = sg_def
+                .get("outputNode")
+                .and_then(|n| n.get("id"))
+                .map(value_id_to_string)
+                .unwrap_or_else(|| "-20".to_string());
+
+            let inner_links = parse_raw_links(sg_def.get("links"));
+            let inner_links_by_id: HashMap<String, RawLink> = inner_links
+                .iter()
+                .map(|l| (l.id.clone(), l.clone()))
+                .collect();
+
+            let mut inner_link_to_input_slot: HashMap<String, usize> = HashMap::new();
+            let sg_inputs = sg_def
+                .get("inputs")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for (slot_idx, slot_def) in sg_inputs.iter().enumerate() {
+                for lid in slot_link_ids(slot_def) {
+                    inner_link_to_input_slot.insert(lid, slot_idx);
+                }
+            }
+
+            // Map each subgraph input slot to its connected outer source (if any).
+            let outer_inputs = node
+                .get("inputs")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let input_slot_count = sg_inputs.len().max(outer_inputs.len());
+            let mut outer_input_sources: Vec<Option<(String, usize)>> =
+                vec![None; input_slot_count];
+
+            for slot_idx in 0..input_slot_count {
+                let expected_name = sg_inputs
+                    .get(slot_idx)
+                    .and_then(|s| s.get("name"))
+                    .and_then(Value::as_str);
+
+                let matched_outer = outer_inputs
+                    .get(slot_idx)
+                    .filter(|oi_slot| match expected_name {
+                        Some(exp) => {
+                            oi_slot.get("name").and_then(Value::as_str) == Some(exp)
+                        }
+                        None => true,
+                    })
+                    .or_else(|| {
+                        expected_name.and_then(|exp| {
+                            outer_inputs.iter().find(|oi_slot| {
+                                oi_slot.get("name").and_then(Value::as_str) == Some(exp)
+                            })
+                        })
+                    })
+                    .or_else(|| outer_inputs.get(slot_idx));
+
+                if let Some(outer_slot) = matched_outer {
+                    if let Some(link_val) = outer_slot.get("link").filter(|v| !v.is_null()) {
+                        let lid = value_id_to_string(link_val);
+                        if let Some(l) = cur_links_by_id.get(&lid) {
+                            outer_input_sources[slot_idx] =
+                                Some((l.origin_id.clone(), l.origin_slot));
+                        }
+                    }
+                }
+            }
+
+            // Map each subgraph output slot to its inner origin (or direct pass-through).
+            let mut out_slot_sources: HashMap<usize, Option<(String, usize)>> = HashMap::new();
+            for il in &inner_links {
+                if il.target_id == output_node_id {
+                    let mapped = if il.origin_id == input_node_id {
+                        let in_slot = inner_link_to_input_slot
+                            .get(&il.id)
+                            .copied()
+                            .unwrap_or(il.origin_slot);
+                        outer_input_sources.get(in_slot).cloned().flatten()
+                    } else {
+                        Some((format!("{}:{}", outer_id, il.origin_id), il.origin_slot))
+                    };
+                    out_slot_sources.insert(il.target_slot, mapped);
+                }
+            }
+            if let Some(sg_outputs) = sg_def.get("outputs").and_then(Value::as_array) {
+                for (out_slot, out_def) in sg_outputs.iter().enumerate() {
+                    if out_slot_sources.contains_key(&out_slot) {
+                        continue;
+                    }
+                    for lid in slot_link_ids(out_def) {
+                        if let Some(il) = inner_links_by_id.get(&lid) {
+                            let mapped = if il.origin_id == input_node_id {
+                                let in_slot = inner_link_to_input_slot
+                                    .get(&il.id)
+                                    .copied()
+                                    .unwrap_or(il.origin_slot);
+                                outer_input_sources.get(in_slot).cloned().flatten()
+                            } else {
+                                Some((format!("{}:{}", outer_id, il.origin_id), il.origin_slot))
+                            };
+                            out_slot_sources.insert(out_slot, mapped);
+                            break;
+                        }
+                    }
+                    out_slot_sources.entry(out_slot).or_insert(None);
+                }
+            }
+
+            let outer_out_count = node
+                .get("outputs")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            for out_slot in 0..outer_out_count {
+                out_slot_sources.entry(out_slot).or_insert(None);
+            }
+
+            for (out_slot, src) in out_slot_sources {
+                output_remap.insert((outer_id.clone(), out_slot), src);
+            }
+
+            contexts.insert(
+                outer_id,
+                SubgraphExpansionCtx {
+                    subgraph_def: sg_def,
+                    input_node_id,
+                    output_node_id,
+                    inner_links,
+                    inner_links_by_id,
+                    inner_link_to_input_slot,
+                    outer_input_sources,
+                },
+            );
+        }
+
+        // Phase B: rebuild nodes & links with all active subgraphs at this level expanded.
+        let mut next_nodes: Vec<Value> = Vec::new();
+        let mut next_links: Vec<RawLink> = Vec::new();
+        let mut dropped_link_ids: HashSet<String> = HashSet::new();
+
+        // Keep/rewire links targeting non-expanded nodes.
+        for link in &cur_links {
+            if expanded_ids.contains(&link.target_id) {
+                continue;
+            }
+            if expanded_ids.contains(&link.origin_id) {
+                match resolve_remapped_origin(&link.origin_id, link.origin_slot, &output_remap) {
+                    Some((res_orig, res_slot)) => {
+                        let mut updated = link.clone();
+                        updated.origin_id = res_orig;
+                        updated.origin_slot = res_slot;
+                        next_links.push(updated);
+                    }
+                    None => {
+                        dropped_link_ids.insert(link.id.clone());
+                    }
+                }
+            } else {
+                next_links.push(link.clone());
+            }
+        }
+
+        for node in &cur_nodes {
+            let outer_id = node
+                .get("id")
+                .map(value_id_to_string)
+                .unwrap_or_default();
+            let Some(ctx) = contexts.get(&outer_id) else {
+                // Non-expanded node: clear any input link referencing a dropped subgraph output.
+                let mut cloned = node.clone();
+                if !dropped_link_ids.is_empty() {
+                    if let Some(inps) = cloned.get_mut("inputs").and_then(Value::as_array_mut) {
+                        for inp in inps {
+                            if let Some(lval) = inp.get("link").filter(|v| !v.is_null()) {
+                                if dropped_link_ids.contains(&value_id_to_string(lval)) {
+                                    if let Some(obj) = inp.as_object_mut() {
+                                        obj.insert("link".into(), Value::Null);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next_nodes.push(cloned);
+                continue;
+            };
+
+            // Forward any parent-level widget overrides targeting this nested subgraph node.
+            let pending_for_self: Vec<(String, Value)> = widget_overrides
+                .iter()
+                .filter(|((nid, _), _)| nid == &outer_id)
+                .map(|((_, wname), val)| (wname.clone(), val.clone()))
+                .collect();
+            for (wname, val) in pending_for_self {
+                widget_overrides.remove(&(outer_id.clone(), wname.clone()));
+                if let Some(in_slot) = find_subgraph_input_slot_by_name(&ctx.subgraph_def, &wname) {
+                    let is_linked = ctx
+                        .outer_input_sources
+                        .get(in_slot)
+                        .and_then(|o| o.as_ref())
+                        .is_some();
+                    if !is_linked {
+                        for (t_id, t_inp, _) in inner_targets_for_input_slot(ctx, in_slot) {
+                            widget_overrides
+                                .insert((format!("{}:{}", outer_id, t_id), t_inp), val.clone());
+                        }
+                    }
+                }
+            }
+
+            // Collect promoted widget overrides from this outer SubgraphNode's `widgets_values`.
+            let inner_nodes = ctx
+                .subgraph_def
+                .get("nodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let inner_class_by_id: HashMap<String, String> = inner_nodes
+                .iter()
+                .filter_map(|n| {
+                    let id = value_id_to_string(n.get("id")?);
+                    let ct = n.get("type")?.as_str()?.to_string();
+                    Some((id, ct))
+                })
+                .collect();
+
+            if let Some(proxy_widgets) = node
+                .get("properties")
+                .and_then(|p| p.get("proxyWidgets"))
+                .and_then(Value::as_array)
+            {
+                if let Some(w_arr) = node.get("widgets_values").and_then(Value::as_array) {
+                    let mut cursor = 0usize;
+                    for entry in proxy_widgets {
+                        if cursor >= w_arr.len() {
+                            break;
+                        }
+                        let Some(pair) = entry.as_array() else {
+                            continue;
+                        };
+                        if pair.len() < 2 {
+                            continue;
+                        }
+                        let target_ref = value_id_to_string(&pair[0]);
+                        let Some(widget_name) = pair[1].as_str() else {
+                            continue;
+                        };
+                        let val = w_arr[cursor].clone();
+                        cursor += 1;
+
+                        if target_ref == "-1" || target_ref == ctx.input_node_id {
+                            if let Some(in_slot) =
+                                find_subgraph_input_slot_by_name(&ctx.subgraph_def, widget_name)
+                            {
+                                let targets = inner_targets_for_input_slot(ctx, in_slot);
+                                if let Some(next_val) = w_arr.get(cursor) {
+                                    let first_target = targets.first();
+                                    let t_class = first_target.and_then(|t| t.2.as_deref());
+                                    let t_inp = first_target
+                                        .map(|t| t.1.as_str())
+                                        .unwrap_or(widget_name);
+                                    if is_trailing_ui_widget_entry(oi, t_class, t_inp, next_val) {
+                                        cursor += 1;
+                                    }
+                                }
+                                let is_linked = ctx
+                                    .outer_input_sources
+                                    .get(in_slot)
+                                    .and_then(|o| o.as_ref())
+                                    .is_some();
+                                if !is_linked && !val.is_null() {
+                                    for (t_id, t_inp, _) in targets {
+                                        widget_overrides.insert(
+                                            (format!("{}:{}", outer_id, t_id), t_inp),
+                                            val.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let t_class = inner_class_by_id.get(&target_ref).map(String::as_str);
+                            if let Some(next_val) = w_arr.get(cursor) {
+                                if is_trailing_ui_widget_entry(oi, t_class, widget_name, next_val) {
+                                    cursor += 1;
+                                }
+                            }
+                            if !val.is_null() {
+                                widget_overrides.insert(
+                                    (
+                                        format!("{}:{}", outer_id, target_ref),
+                                        widget_name.to_string(),
+                                    ),
+                                    val,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if let Some(w_arr) = node.get("widgets_values").and_then(Value::as_array) {
+                if !w_arr.is_empty() {
+                    // Fallback when `proxyWidgets` is absent: pair widget-bearing
+                    // inputs on the outer subgraph node with `widgets_values`.
+                    let outer_inputs = node
+                        .get("inputs")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut cursor = 0usize;
+                    for (slot_idx, o_inp) in outer_inputs.iter().enumerate() {
+                        if cursor >= w_arr.len() {
+                            break;
+                        }
+                        if o_inp.get("widget").is_none() {
+                            continue;
+                        }
+                        let val = w_arr[cursor].clone();
+                        cursor += 1;
+                        let sg_slot = o_inp
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .and_then(|n| find_subgraph_input_slot_by_name(&ctx.subgraph_def, n))
+                            .unwrap_or(slot_idx);
+                        let targets = inner_targets_for_input_slot(ctx, sg_slot);
+                        if let Some(next_val) = w_arr.get(cursor) {
+                            let first_target = targets.first();
+                            let t_class = first_target.and_then(|t| t.2.as_deref());
+                            let t_inp = first_target
+                                .map(|t| t.1.as_str())
+                                .or_else(|| o_inp.get("name").and_then(Value::as_str))
+                                .unwrap_or("");
+                            if is_trailing_ui_widget_entry(oi, t_class, t_inp, next_val) {
+                                cursor += 1;
+                            }
+                        }
+                        let is_linked = ctx
+                            .outer_input_sources
+                            .get(sg_slot)
+                            .and_then(|o| o.as_ref())
+                            .is_some();
+                        if !is_linked && !val.is_null() {
+                            for (t_id, t_inp, _) in targets {
+                                widget_overrides.insert(
+                                    (format!("{}:{}", outer_id, t_id), t_inp),
+                                    val.clone(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Instantiate every inner node with namespaced ID `{outer_id}:{inner_id}`
+            // and rewired incoming links.
+            for inner_node in &inner_nodes {
+                let mut cloned = inner_node.clone();
+                let inner_id = cloned
+                    .get("id")
+                    .map(value_id_to_string)
+                    .unwrap_or_default();
+                let flat_id = format!("{}:{}", outer_id, inner_id);
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert("id".into(), Value::String(flat_id.clone()));
+                }
+
+                if let Some(inps) = cloned.get_mut("inputs").and_then(Value::as_array_mut) {
+                    for (slot_idx, inp) in inps.iter_mut().enumerate() {
+                        let Some(old_link_id) = inp
+                            .get("link")
+                            .filter(|v| !v.is_null())
+                            .map(value_id_to_string)
+                        else {
+                            continue;
+                        };
+                        let Some(il) = ctx.inner_links_by_id.get(&old_link_id) else {
+                            if let Some(obj) = inp.as_object_mut() {
+                                obj.insert("link".into(), Value::Null);
+                            }
+                            continue;
+                        };
+
+                        if il.origin_id == ctx.input_node_id {
+                            let in_slot = ctx
+                                .inner_link_to_input_slot
+                                .get(&il.id)
+                                .copied()
+                                .unwrap_or(il.origin_slot);
+                            let resolved = ctx
+                                .outer_input_sources
+                                .get(in_slot)
+                                .cloned()
+                                .flatten()
+                                .and_then(|(ext_orig, ext_slot)| {
+                                    resolve_remapped_origin(&ext_orig, ext_slot, &output_remap)
+                                });
+                            if let Some((res_orig, res_slot)) = resolved {
+                                next_link_id += 1;
+                                let new_lid = next_link_id.to_string();
+                                next_links.push(RawLink {
+                                    id: new_lid.clone(),
+                                    origin_id: res_orig,
+                                    origin_slot: res_slot,
+                                    target_id: flat_id.clone(),
+                                    target_slot: slot_idx,
+                                    link_type: il.link_type.clone(),
+                                });
+                                if let Some(obj) = inp.as_object_mut() {
+                                    obj.insert("link".into(), Value::from(next_link_id));
+                                }
+                            } else if let Some(obj) = inp.as_object_mut() {
+                                // Unconnected boundary input (e.g. promoted widget):
+                                // clear link so inner widget value / override is used.
+                                obj.insert("link".into(), Value::Null);
+                            }
+                        } else {
+                            next_link_id += 1;
+                            let new_lid = next_link_id.to_string();
+                            next_links.push(RawLink {
+                                id: new_lid,
+                                origin_id: format!("{}:{}", outer_id, il.origin_id),
+                                origin_slot: il.origin_slot,
+                                target_id: flat_id.clone(),
+                                target_slot: slot_idx,
+                                link_type: il.link_type.clone(),
+                            });
+                            if let Some(obj) = inp.as_object_mut() {
+                                obj.insert("link".into(), Value::from(next_link_id));
+                            }
+                        }
+                    }
+                }
+                next_nodes.push(cloned);
+            }
+        }
+
+        cur_nodes = next_nodes;
+        cur_links = next_links;
+    }
+
+    FlattenedUiGraph {
+        nodes: cur_nodes,
+        links: cur_links,
+        widget_overrides,
+        warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UI -> API conversion
 // ---------------------------------------------------------------------------
 
@@ -1003,15 +1826,16 @@ enum Resolved {
 }
 
 struct UiConverter<'a> {
-    ui: &'a Value,
     oi: &'a ObjectInfoMap,
     warnings: &'a mut Vec<String>,
     node_index: HashMap<String, usize>,
     nodes: Vec<Value>,
     links: HashMap<String, LinkInfo>,
+    widget_overrides: &'a HashMap<(String, String), Value>,
 }
 
-/// Convert a LiteGraph UI workflow JSON into a ComfyUI API-format prompt map.
+/// Convert a LiteGraph UI workflow JSON (including ComfyUI native subgraphs)
+/// into a ComfyUI API-format prompt map.
 pub fn convert_ui_to_api(
     ui_workflow: &Value,
     object_info: &ObjectInfoMap,
@@ -1020,29 +1844,43 @@ pub fn convert_ui_to_api(
         return Ok((ui_workflow.clone(), Vec::new()));
     }
 
-    let nodes: Vec<Value> = ui_workflow
-        .get("nodes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut warnings: Vec<String> = Vec::new();
+    let flattened = flatten_subgraphs(ui_workflow, object_info);
+    convert_flattened_to_api(&flattened, object_info)
+}
+
+fn convert_flattened_to_api(
+    flattened: &FlattenedUiGraph,
+    object_info: &ObjectInfoMap,
+) -> Result<(Value, Vec<String>)> {
+    let nodes = flattened.nodes.clone();
+    let mut warnings = flattened.warnings.clone();
 
     let mut node_index = HashMap::new();
     for (i, n) in nodes.iter().enumerate() {
         if let Some(id) = n.get("id") {
-            node_index.insert(id.to_string(), i);
+            node_index.insert(value_id_to_string(id), i);
         }
     }
 
+    let mut links = HashMap::new();
+    for l in &flattened.links {
+        links.insert(
+            l.id.clone(),
+            LinkInfo {
+                origin: l.origin_id.clone(),
+                origin_slot: l.origin_slot,
+            },
+        );
+    }
+
     let mut conv = UiConverter {
-        ui: ui_workflow,
         oi: object_info,
         warnings: &mut warnings,
         node_index,
         nodes,
-        links: HashMap::new(),
+        links,
+        widget_overrides: &flattened.widget_overrides,
     };
-    conv.parse_links()?;
 
     let result = conv.build()?;
     Ok((result, warnings))
@@ -1056,51 +1894,6 @@ fn as_usize(value: Option<&Value>) -> usize {
 }
 
 impl<'a> UiConverter<'a> {
-    /// Parse the workflow `links` field (array-of-arrays format).
-    fn parse_links(&mut self) -> Result<()> {
-        match self.ui.get("links") {
-            Some(Value::Array(links)) => {
-                for link in links {
-                    let Some(arr) = link.as_array() else {
-                        continue;
-                    };
-                    if arr.len() < 6 {
-                        continue;
-                    }
-                    let link_id = arr[0].to_string();
-                    self.links.insert(
-                        link_id,
-                        LinkInfo {
-                            origin: arr[1].to_string(),
-                            origin_slot: as_usize(arr.get(2)),
-                        },
-                    );
-                }
-                Ok(())
-            }
-            Some(Value::Object(map)) => {
-                for (_, link) in map.iter() {
-                    let Some(arr) = link.as_array() else {
-                        continue;
-                    };
-                    if arr.len() < 6 {
-                        continue;
-                    }
-                    let link_id = arr[0].to_string();
-                    self.links.insert(
-                        link_id,
-                        LinkInfo {
-                            origin: arr[1].to_string(),
-                            origin_slot: as_usize(arr.get(2)),
-                        },
-                    );
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
     fn find_node(&self, id: &str) -> Option<&Value> {
         self.node_index.get(id).map(|&i| &self.nodes[i])
     }
@@ -1113,7 +1906,7 @@ impl<'a> UiConverter<'a> {
         if link.is_null() {
             return None;
         }
-        self.links.get(&link.to_string()).cloned()
+        self.links.get(&value_id_to_string(link)).cloned()
     }
 
     fn node_mode(node: &Value) -> i64 {
@@ -1219,7 +2012,7 @@ impl<'a> UiConverter<'a> {
 
             let id = node
                 .get("id")
-                .map(|v| v.to_string())
+                .map(value_id_to_string)
                 .unwrap_or_else(|| i.to_string());
 
             if !self.oi.is_empty() && self.oi.get(class_type).is_none() {
@@ -1229,7 +2022,7 @@ impl<'a> UiConverter<'a> {
                     .and_then(Value::as_array)
                     .map(|arr| !arr.is_empty())
                     .unwrap_or(false);
-                if !has_outgoing_links && !has_declared_outputs {
+                if !has_outgoing_links && !has_declared_outputs && !looks_like_uuid(class_type) {
                     // Frontend-only virtual UI widget (e.g. rgthree bypasser/muter/label/bookmark)
                     // not registered on the ComfyUI backend: omit from API prompt.
                     self.warnings.push(format!(
@@ -1237,8 +2030,15 @@ impl<'a> UiConverter<'a> {
                     ));
                     continue;
                 }
-                self.warnings
-                    .push(format!("unknown node '{class_type}' (id {id}) missing from object_info"));
+                if looks_like_uuid(class_type) {
+                    self.warnings.push(format!(
+                        "subgraph definition '{class_type}' (id {id}) missing from workflow definitions.subgraphs"
+                    ));
+                } else {
+                    self.warnings.push(format!(
+                        "unknown node '{class_type}' (id {id}) missing from object_info"
+                    ));
+                }
             }
             if node.get("subgraph_id").is_some() {
                 self.warnings
@@ -1252,7 +2052,7 @@ impl<'a> UiConverter<'a> {
                 .unwrap_or(false);
 
             // Widget value map for this node.
-            let widget_map: Map<String, Value> = if widgets_is_object {
+            let mut widget_map: Map<String, Value> = if widgets_is_object {
                 node.get("widgets_values")
                     .and_then(Value::as_object)
                     .cloned()
@@ -1260,6 +2060,13 @@ impl<'a> UiConverter<'a> {
             } else {
                 self.map_widget_values(class_type, &node, &widgets)
             };
+
+            // Apply promoted widget overrides from enclosing SubgraphNode(s).
+            for ((ov_node_id, ov_field), ov_val) in self.widget_overrides {
+                if ov_node_id == &id && !ov_val.is_null() {
+                    widget_map.insert(ov_field.clone(), ov_val.clone());
+                }
+            }
 
             let mut inputs = Map::new();
 
@@ -1273,7 +2080,7 @@ impl<'a> UiConverter<'a> {
                     if link_val.map(|v| v.is_null()).unwrap_or(true) {
                         continue;
                     }
-                    let link_id = link_val.unwrap_or(&Value::Null).to_string();
+                    let link_id = value_id_to_string(link_val.unwrap_or(&Value::Null));
                     let Some(info) = self.links.get(&link_id) else {
                         inputs.insert(name.to_string(), Value::Null);
                         continue;
@@ -1551,9 +2358,12 @@ pub fn apply_overrides_to_api_prompt(
         .ok_or_else(|| anyhow::anyhow!("API prompt is not a JSON object"))?;
 
     for (key, text) in prompt_overrides {
-        let (node_id, field) = match key.split_once(':') {
-            Some((n, f)) => (n.to_string(), Some(f.to_string())),
-            None => (key.clone(), None),
+        let (node_id, field) = if obj.contains_key(key) {
+            (key.clone(), None)
+        } else if let Some((n, f)) = key.rsplit_once(':') {
+            (n.to_string(), Some(f.to_string()))
+        } else {
+            (key.clone(), None)
         };
         let Some(node) = obj.get_mut(&node_id) else {
             continue;
@@ -1630,9 +2440,12 @@ pub fn apply_image_overrides_to_api_prompt(
         .ok_or_else(|| anyhow::anyhow!("API prompt is not a JSON object"))?;
 
     for (key, ov) in image_overrides {
-        let (node_id, field) = match key.split_once(':') {
-            Some((n, f)) => (n, f),
-            None => (key.as_str(), "image"),
+        let (node_id, field) = if obj.contains_key(key) {
+            (key.as_str(), "image")
+        } else if let Some((n, f)) = key.rsplit_once(':') {
+            (n, f)
+        } else {
+            (key.as_str(), "image")
         };
         let Some(inputs) = obj
             .get_mut(node_id)
@@ -2354,5 +3167,262 @@ mod tests {
         let updated = apply_image_overrides_to_api_prompt(&api, &overrides).unwrap();
         assert_eq!(updated["97"]["inputs"]["image"], json!("sub/new_in.jpg"));
         assert_eq!(updated["97"]["inputs"]["source"], json!("input"));
+    }
+
+    #[test]
+    fn convert_flattens_comfyui_native_subgraph_with_object_links_and_proxy_widgets() {
+        let oi = basic_object_info();
+        let sg_uuid = "ee9340bd-2ecd-4b71-8a6a-04bbee1f5ad0";
+        let ui = json!({
+            "nodes": [
+                {
+                    "id": 1,
+                    "type": "CheckpointLoaderSimple",
+                    "widgets_values": ["model.safetensors"]
+                },
+                {
+                    "id": 206,
+                    "type": sg_uuid,
+                    "title": "Sampler Subgraph",
+                    "inputs": [
+                        {"name": "model", "type": "MODEL", "link": 100},
+                        {"name": "vae", "type": "VAE", "link": 101},
+                        {"name": "positive_text", "type": "STRING", "widget": {"name": "positive_text"}, "link": null}
+                    ],
+                    "outputs": [
+                        {"name": "IMAGE", "type": "IMAGE", "links": [102]}
+                    ],
+                    "properties": {
+                        "proxyWidgets": [
+                            ["-1", "positive_text"],
+                            ["15", "seed"]
+                        ]
+                    },
+                    "widgets_values": ["promoted sunset ocean", 98765, "randomize"]
+                },
+                {
+                    "id": 300,
+                    "type": "SaveImage",
+                    "inputs": [{"name": "images", "type": "IMAGE", "link": 102}],
+                    "widgets_values": ["ComfyUI_sg"]
+                }
+            ],
+            "links": [
+                [100, 1, 0, 206, 0, "MODEL"],
+                [101, 1, 2, 206, 1, "VAE"],
+                [102, 206, 0, 300, 0, "IMAGE"]
+            ],
+            "definitions": {
+                "subgraphs": [
+                    {
+                        "id": sg_uuid,
+                        "name": "Sampler Subgraph",
+                        "inputNode": {"id": -10, "bounding": [0, 0, 100, 100]},
+                        "outputNode": {"id": -20, "bounding": [800, 0, 100, 100]},
+                        "inputs": [
+                            {"id": "in-1", "name": "model", "type": "MODEL", "linkIds": [10]},
+                            {"id": "in-2", "name": "vae", "type": "VAE", "linkIds": [11]},
+                            {"id": "in-3", "name": "positive_text", "type": "STRING", "linkIds": [12]}
+                        ],
+                        "outputs": [
+                            {"id": "out-1", "name": "IMAGE", "type": "IMAGE", "linkIds": [15]}
+                        ],
+                        "nodes": [
+                            {
+                                "id": 12,
+                                "type": "CLIPTextEncode",
+                                "title": "Positive Prompt",
+                                "inputs": [{"name": "text", "type": "STRING", "link": 12}],
+                                "widgets_values": ["template default prompt"]
+                            },
+                            {
+                                "id": 15,
+                                "type": "KSampler",
+                                "inputs": [
+                                    {"name": "model", "type": "MODEL", "link": 10},
+                                    {"name": "positive", "type": "CONDITIONING", "link": 13}
+                                ],
+                                "widgets_values": [111, "fixed", 20, 7.5, "euler", "normal", 1.0]
+                            },
+                            {
+                                "id": 16,
+                                "type": "VAEDecode",
+                                "inputs": [
+                                    {"name": "samples", "type": "LATENT", "link": 14},
+                                    {"name": "vae", "type": "VAE", "link": 11}
+                                ],
+                                "widgets_values": []
+                            }
+                        ],
+                        "links": [
+                            {"id": 10, "origin_id": -10, "origin_slot": 0, "target_id": 15, "target_slot": 0, "type": "MODEL"},
+                            {"id": 11, "origin_id": -10, "origin_slot": 1, "target_id": 16, "target_slot": 1, "type": "VAE"},
+                            {"id": 12, "origin_id": -10, "origin_slot": 2, "target_id": 12, "target_slot": 0, "type": "STRING"},
+                            {"id": 13, "origin_id": 12, "origin_slot": 0, "target_id": 15, "target_slot": 1, "type": "CONDITIONING"},
+                            {"id": 14, "origin_id": 15, "origin_slot": 0, "target_id": 16, "target_slot": 0, "type": "LATENT"},
+                            {"id": 15, "origin_id": 16, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"}
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let (api, warnings) = convert_ui_to_api(&ui, &oi).expect("subgraph conversion failed");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // Subgraph wrapper node 206 must be replaced by flattened inner nodes.
+        assert!(api.get("206").is_none(), "subgraph UUID node must not remain in API output");
+        assert_eq!(api["206:12"]["class_type"], json!("CLIPTextEncode"));
+        assert_eq!(api["206:12"]["inputs"]["text"], json!("promoted sunset ocean"));
+        assert_eq!(api["206:15"]["class_type"], json!("KSampler"));
+        assert_eq!(api["206:15"]["inputs"]["model"], json!(["1", 0]));
+        assert_eq!(api["206:15"]["inputs"]["positive"], json!(["206:12", 0]));
+        assert_eq!(api["206:15"]["inputs"]["seed"], json!(98765));
+        assert_eq!(api["206:15"]["inputs"]["steps"], json!(20));
+        assert_eq!(api["206:16"]["inputs"]["samples"], json!(["206:15", 0]));
+        assert_eq!(api["206:16"]["inputs"]["vae"], json!(["1", 2]));
+        assert_eq!(api["300"]["inputs"]["images"], json!(["206:16", 0]));
+
+        // Workflow inspection must discover inner prompt/seed nodes and trace connections.
+        let insp = inspect_workflow(&ui, Some(&oi));
+        assert_eq!(insp.prompt_nodes.len(), 1);
+        assert_eq!(insp.prompt_nodes[0].node_id, "206:12");
+        assert_eq!(insp.prompt_nodes[0].current_text, "promoted sunset ocean");
+        assert_eq!(insp.seed_nodes.len(), 1);
+        assert_eq!(insp.seed_nodes[0].node_id, "206:15");
+        assert_eq!(insp.seed_nodes[0].current_seed, 98765);
+
+        // Prompt & seed overrides must work with colon-containing flattened node IDs.
+        let mut overrides = BTreeMap::new();
+        overrides.insert("206:12:text".to_string(), "overridden moonlit forest".to_string());
+        let updated = apply_overrides_to_api_prompt(&api, &overrides, SeedMode::Fixed, 555).unwrap();
+        assert_eq!(updated["206:12"]["inputs"]["text"], json!("overridden moonlit forest"));
+        assert_eq!(updated["206:15"]["inputs"]["seed"], json!(555));
+    }
+
+    #[test]
+    fn convert_flattens_nested_and_chained_subgraphs_and_bypassed_subgraph() {
+        let oi = basic_object_info();
+        let outer_sg = "aaaaaaaa-1111-2222-3333-444444444444";
+        let inner_sg = "bbbbbbbb-1111-2222-3333-444444444444";
+        let pass_sg = "cccccccc-1111-2222-3333-444444444444";
+
+        let ui = json!({
+            "nodes": [
+                {"id": 1, "type": "LoadImage", "widgets_values": ["ref.png", "image"]},
+                {
+                    "id": 10,
+                    "type": outer_sg,
+                    "inputs": [{"name": "image", "type": "IMAGE", "link": 1}],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [2]}]
+                },
+                {
+                    "id": 20,
+                    "type": pass_sg,
+                    "inputs": [{"name": "image", "type": "IMAGE", "link": 2}],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [3]}]
+                },
+                {
+                    "id": 25,
+                    "type": outer_sg,
+                    "mode": 4,
+                    "inputs": [{"name": "image", "type": "IMAGE", "link": 3}],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [4]}]
+                },
+                {
+                    "id": 30,
+                    "type": "SaveImage",
+                    "inputs": [{"name": "images", "type": "IMAGE", "link": 4}],
+                    "widgets_values": ["nested_out"]
+                }
+            ],
+            "links": [
+                {"id": 1, "origin_id": 1, "origin_slot": 0, "target_id": 10, "target_slot": 0, "type": "IMAGE"},
+                {"id": 2, "origin_id": 10, "origin_slot": 0, "target_id": 20, "target_slot": 0, "type": "IMAGE"},
+                {"id": 3, "origin_id": 20, "origin_slot": 0, "target_id": 25, "target_slot": 0, "type": "IMAGE"},
+                {"id": 4, "origin_id": 25, "origin_slot": 0, "target_id": 30, "target_slot": 0, "type": "IMAGE"}
+            ],
+            "definitions": {
+                "subgraphs": [
+                    {
+                        "id": outer_sg,
+                        "name": "Outer",
+                        "inputNode": {"id": -10},
+                        "outputNode": {"id": -20},
+                        "inputs": [{"name": "image", "type": "IMAGE", "linkIds": [1]}],
+                        "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [2]}],
+                        "nodes": [
+                            {
+                                "id": 5,
+                                "type": inner_sg,
+                                "inputs": [{"name": "image", "type": "IMAGE", "link": 1}],
+                                "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [2]}]
+                            }
+                        ],
+                        "links": [
+                            {"id": 1, "origin_id": -10, "origin_slot": 0, "target_id": 5, "target_slot": 0, "type": "IMAGE"},
+                            {"id": 2, "origin_id": 5, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"}
+                        ]
+                    },
+                    {
+                        "id": inner_sg,
+                        "name": "Inner",
+                        "inputNode": {"id": -10},
+                        "outputNode": {"id": -20},
+                        "inputs": [{"name": "image", "type": "IMAGE", "linkIds": [1]}],
+                        "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [2]}],
+                        "nodes": [
+                            {
+                                "id": 7,
+                                "type": "VAEDecode",
+                                "inputs": [{"name": "samples", "type": "IMAGE", "link": 1}],
+                                "widgets_values": []
+                            }
+                        ],
+                        "links": [
+                            {"id": 1, "origin_id": -10, "origin_slot": 0, "target_id": 7, "target_slot": 0, "type": "IMAGE"},
+                            {"id": 2, "origin_id": 7, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"}
+                        ]
+                    },
+                    {
+                        "id": pass_sg,
+                        "name": "Passthrough",
+                        "inputNode": {"id": -10},
+                        "outputNode": {"id": -20},
+                        "inputs": [{"name": "image", "type": "IMAGE", "linkIds": [1]}],
+                        "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [1]}],
+                        "nodes": [],
+                        "links": [
+                            {"id": 1, "origin_id": -10, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"}
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let (api, warnings) = convert_ui_to_api(&ui, &oi).expect("nested subgraph conversion failed");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert!(api.get("10").is_none());
+        assert!(api.get("20").is_none());
+        assert!(api.get("25").is_none(), "bypassed subgraph must be omitted");
+        assert_eq!(api["10:5:7"]["inputs"]["samples"], json!(["1", 0]));
+        assert_eq!(api["30"]["inputs"]["images"], json!(["10:5:7", 0]));
+
+        // Image override with colon-containing flattened subgraph ID.
+        let mut img_api = api.clone();
+        img_api.as_object_mut().unwrap().insert(
+            "10:5:1".to_string(),
+            json!({"class_type": "LoadImage", "inputs": {"image": "old.png"}}),
+        );
+        let mut img_ov = BTreeMap::new();
+        img_ov.insert(
+            "10:5:1:image".to_string(),
+            ImageOverride {
+                filename: "new_ref.png".to_string(),
+                folder_type: Some("input".to_string()),
+            },
+        );
+        let updated = apply_image_overrides_to_api_prompt(&img_api, &img_ov).unwrap();
+        assert_eq!(updated["10:5:1"]["inputs"]["image"], json!("new_ref.png"));
     }
 }
