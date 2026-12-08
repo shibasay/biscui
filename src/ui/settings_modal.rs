@@ -1,0 +1,195 @@
+use eframe::egui;
+
+use crate::app::ComfyPromptStudioApp;
+use crate::models::LlmEngineKind;
+
+pub fn show_settings_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
+    let mut open = app.settings_open;
+    let mut should_save = false;
+    let mut should_cancel = false;
+    let mut fetch_models = false;
+
+    egui::Window::new("設定 — ComfyUI Prompt Studio")
+        .open(&mut open)
+        .resizable(true)
+        .default_width(540.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // 1. ComfyUI settings
+                ui.heading("ComfyUI 接続設定");
+                ui.horizontal(|ui| {
+                    ui.label("ComfyUI URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.settings_draft.comfy_base_url)
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("出力フォルダ (任意):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.settings_draft.comfy_output_dir_hint)
+                            .hint_text("例: F:\\ComfyUI\\output (「ComfyUI 出力フォルダ」ボタン用)")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+
+                ui.separator();
+
+                // 2. Local LLM (Strata / OpenAI-compatible) settings
+                ui.heading("ローカル LLM 設定 (OpenAI 互換 / Strata)");
+                ui.horizontal(|ui| {
+                    ui.label("Base URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.settings_draft.llm_base_url)
+                            .hint_text("http://127.0.0.1:8081/v1")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("API Key:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.settings_draft.llm_api_key)
+                            .hint_text("strata-local (不要なら空)")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("モデル ID:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.settings_draft.llm_model)
+                            .hint_text("空欄なら /v1/models の先頭モデルを自動使用")
+                            .desired_width(ui.available_width() - 105.0),
+                    );
+                    if ui.button("モデル一覧取得").clicked() {
+                        fetch_models = true;
+                    }
+                });
+
+                if !app.available_llm_models.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("検出済み:");
+                        for m in &app.available_llm_models {
+                            if ui.small_button(m).clicked() {
+                                app.settings_draft.llm_model = m.clone();
+                            }
+                        }
+                    });
+                }
+
+                ui.separator();
+
+                // 3. Unload engine & VRAM coordination
+                ui.heading("モデルアンロード & VRAM 調停");
+                ui.horizontal(|ui| {
+                    ui.label("LLM エンジン種別:");
+                    egui::ComboBox::from_id_salt("settings_llm_engine")
+                        .width(240.0)
+                        .selected_text(app.settings_draft.llm_engine.display_name())
+                        .show_ui(ui, |ui| {
+                            for kind in LlmEngineKind::ALL {
+                                ui.selectable_value(
+                                    &mut app.settings_draft.llm_engine,
+                                    kind.clone(),
+                                    kind.display_name(),
+                                );
+                            }
+                        });
+                });
+
+                match app.settings_draft.llm_engine {
+                    LlmEngineKind::Strata => {
+                        ui.weak("Strata: POST {origin}/unload?wait=1（404 時は /v1/unload?wait=1 へフォールバック）");
+                    }
+                    LlmEngineKind::Ollama => {
+                        ui.weak("Ollama: POST {origin}/api/generate {\"model\": ..., \"keep_alive\": 0}");
+                    }
+                    LlmEngineKind::LmStudio => {
+                        ui.weak("LM Studio: POST {origin}/api/v1/models/unload");
+                    }
+                    LlmEngineKind::LlamaServer => {
+                        ui.weak("llama-server: POST {origin}/models/unload");
+                    }
+                    LlmEngineKind::CustomHttp => {
+                        ui.horizontal(|ui| {
+                            ui.label("Method:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut app.settings_draft.custom_unload_method,
+                                )
+                                .desired_width(70.0),
+                            );
+                            ui.label("URL:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut app.settings_draft.custom_unload_url,
+                                )
+                                .desired_width(ui.available_width()),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Body:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut app.settings_draft.custom_unload_body,
+                                )
+                                .desired_width(ui.available_width()),
+                            );
+                        });
+                    }
+                    LlmEngineKind::CustomCommand => {
+                        ui.horizontal(|ui| {
+                            ui.label("コマンド:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut app.settings_draft.custom_unload_command,
+                                )
+                                .hint_text("例: lms unload --all")
+                                .desired_width(ui.available_width()),
+                            );
+                        });
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut app.settings_draft.auto_unload_llm_before_comfy,
+                    "ComfyUI 実行前に LLM を自動アンロードする（メモリ節約・推奨）",
+                );
+                ui.checkbox(
+                    &mut app.settings_draft.auto_free_comfy_before_llm,
+                    "LLM 会話送信前に ComfyUI モデルを自動解放 (/free) する",
+                );
+                ui.checkbox(
+                    &mut app.settings_draft.show_reasoning_content,
+                    "LLM の思考過程 (reasoning_content) を既定で展開表示する",
+                );
+
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        should_save = true;
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        should_cancel = true;
+                    }
+                });
+            });
+        });
+
+    if fetch_models {
+        app.refresh_llm_models(ctx);
+    }
+    if should_save {
+        app.settings = app.settings_draft.clone();
+        if let Err(e) = app.db.save_settings(&app.settings) {
+            app.set_error(format!("設定の保存に失敗: {}", e));
+        } else {
+            app.set_info("設定を保存しました。");
+            app.refresh_comfy(ctx);
+        }
+        app.settings_open = false;
+    } else if should_cancel || !open {
+        app.settings_open = false;
+    }
+}
