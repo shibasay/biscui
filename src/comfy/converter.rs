@@ -2475,6 +2475,182 @@ pub fn apply_image_overrides_to_api_prompt(
     Ok(api)
 }
 
+/// Returns true if `input_name` is declared as a required input on `class_type`
+/// in ComfyUI `/object_info`.
+fn is_required_input(oi: &ObjectInfoMap, class_type: &str, input_name: &str) -> bool {
+    let Some(info) = oi.get(class_type) else {
+        return false;
+    };
+    if let Some(req) = info
+        .input
+        .as_ref()
+        .and_then(|m| m.get("required"))
+        .and_then(Value::as_object)
+    {
+        return req.contains_key(input_name);
+    }
+    if let Some(req_order) = info.input_order.as_ref().and_then(|o| o.required.as_ref()) {
+        return req_order.iter().any(|k| k == input_name);
+    }
+    false
+}
+
+/// Extract the declared ComfyUI type name (e.g. `"IMAGE"`, `"CONDITIONING"`) of an input.
+fn lookup_input_type_name<'a>(
+    oi: &'a ObjectInfoMap,
+    class_type: &str,
+    input_name: &str,
+) -> Option<&'a str> {
+    let info = oi.get(class_type)?;
+    let spec = lookup_input_spec(info, input_name)?;
+    spec.as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .or_else(|| spec.as_str())
+}
+
+/// Parse an API link value (`["node_id", slot]` or `[node_id, slot]`) into `(node_id, slot)`.
+fn parse_api_link(val: &Value) -> Option<(String, usize)> {
+    let arr = val.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let src_id = value_id_to_string(&arr[0]);
+    let slot = as_usize(arr.get(1));
+    Some((src_id, slot))
+}
+
+/// Bypass (disable) the specified node IDs in an API-format ComfyUI prompt,
+/// mirroring ComfyUI's Bypass behavior:
+/// - The bypassed nodes themselves are removed from the prompt.
+/// - Downstream optional inputs connected from them are simply omitted.
+/// - Downstream nodes whose *required* input is severed are either bypassed
+///   with type-matching pass-through rewiring (e.g., `ReferenceLatent` passing
+///   `CONDITIONING` through, or `ImageStitch` passing `image1` through) or
+///   pruned when no pass-through input exists (e.g., `ImageScale`, `VAEEncode`),
+///   propagating cleanly until a fixed point.
+pub fn bypass_nodes_in_api_prompt(
+    api_prompt: &Value,
+    disabled_node_ids: &HashSet<String>,
+    object_info: &ObjectInfoMap,
+) -> Result<Value> {
+    if disabled_node_ids.is_empty() {
+        return Ok(api_prompt.clone());
+    }
+
+    let mut api = api_prompt.clone();
+    let obj = api
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("API prompt is not a JSON object"))?;
+
+    // Map removed node_id -> (output_slot -> passthrough link Value).
+    // If an output slot is absent from the inner map, links from it are severed.
+    let mut removed: HashMap<String, HashMap<usize, Value>> = HashMap::new();
+    for id in disabled_node_ids {
+        if obj.remove(id).is_some() {
+            removed.insert(id.clone(), HashMap::new());
+        }
+    }
+    if removed.is_empty() {
+        return Ok(api);
+    }
+
+    let max_iters = obj.len().saturating_add(4);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        let mut newly_removed: Vec<(String, HashMap<usize, Value>)> = Vec::new();
+
+        for (node_id, node_val) in obj.iter_mut() {
+            let class_type = node_val
+                .get("class_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let Some(inputs) = node_val
+                .as_object_mut()
+                .and_then(|n| n.get_mut("inputs"))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+
+            let mut to_remove_keys: Vec<String> = Vec::new();
+            let mut to_rewire: Vec<(String, Value)> = Vec::new();
+            let mut severed_required = false;
+
+            for (inp_name, inp_val) in inputs.iter() {
+                let Some((src_id, src_slot)) = parse_api_link(inp_val) else {
+                    continue;
+                };
+                let Some(slot_map) = removed.get(&src_id) else {
+                    continue;
+                };
+                if let Some(passthrough_link) = slot_map.get(&src_slot) {
+                    to_rewire.push((inp_name.clone(), passthrough_link.clone()));
+                } else {
+                    to_remove_keys.push(inp_name.clone());
+                    if is_required_input(object_info, &class_type, inp_name) {
+                        severed_required = true;
+                    }
+                }
+            }
+
+            for (k, new_link) in to_rewire {
+                inputs.insert(k, new_link);
+                changed = true;
+            }
+            for k in to_remove_keys {
+                inputs.remove(&k);
+                changed = true;
+            }
+
+            if severed_required {
+                // Build pass-through map for any output slot whose declared type matches
+                // an active remaining linked input on this node.
+                let mut passthrough_slots: HashMap<usize, Value> = HashMap::new();
+                if let Some(outputs) = object_info
+                    .get(&class_type)
+                    .and_then(|info| info.output.as_ref())
+                {
+                    for (out_slot, out_val) in outputs.iter().enumerate() {
+                        let Some(out_type) = out_val.as_str() else {
+                            continue;
+                        };
+                        for (other_name, other_val) in inputs.iter() {
+                            let Some((up_id, _)) = parse_api_link(other_val) else {
+                                continue;
+                            };
+                            if removed.contains_key(&up_id) {
+                                continue;
+                            }
+                            if lookup_input_type_name(object_info, &class_type, other_name)
+                                == Some(out_type)
+                            {
+                                passthrough_slots.insert(out_slot, other_val.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                newly_removed.push((node_id.clone(), passthrough_slots));
+            }
+        }
+
+        if !newly_removed.is_empty() {
+            changed = true;
+            for (nid, pt) in newly_removed {
+                obj.remove(&nid);
+                removed.insert(nid, pt);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Ok(api)
+}
+
 const PROMPT_OVERRIDE_FIELDS: &[&str] = &["text", "prompt", "string", "value"];
 
 #[cfg(test)]
@@ -3424,5 +3600,89 @@ mod tests {
         );
         let updated = apply_image_overrides_to_api_prompt(&img_api, &img_ov).unwrap();
         assert_eq!(updated["10:5:1"]["inputs"]["image"], json!("new_ref.png"));
+    }
+
+    #[test]
+    fn bypass_nodes_in_api_prompt_handles_optional_preprocess_and_passthrough_chains() {
+        let oi_json = json!({
+            "LoadImage": {
+                "input": { "required": { "image": [["a.png", "b.png"], {"image_upload": true}] } },
+                "output": ["IMAGE", "MASK"]
+            },
+            "ImageScale": {
+                "input": { "required": { "image": ["IMAGE"], "width": ["INT", {}] } },
+                "output": ["IMAGE"]
+            },
+            "QwenImageEdit": {
+                "input": {
+                    "required": { "prompt": ["STRING", {}], "image1": ["IMAGE"] },
+                    "optional": { "image2": ["IMAGE"] }
+                },
+                "output": ["CONDITIONING"]
+            },
+            "VAEEncode": {
+                "input": { "required": { "pixels": ["IMAGE"], "vae": ["VAE"] } },
+                "output": ["LATENT"]
+            },
+            "ReferenceLatent": {
+                "input": {
+                    "required": {
+                        "conditioning": ["CONDITIONING"],
+                        "latent": ["LATENT"]
+                    }
+                },
+                "output": ["CONDITIONING"]
+            },
+            "KSampler": {
+                "input": { "required": { "positive": ["CONDITIONING"] } },
+                "output": ["LATENT"]
+            }
+        });
+        let oi: ObjectInfoMap = serde_json::from_value(oi_json).unwrap();
+
+        // 1) LoadImage #2 -> ImageScale #25 (required) -> QwenImageEdit #10.image2 (optional)
+        //    AND LoadImage #2 -> VAEEncode #26 (required) -> ReferenceLatent #27 (required, passes conditioning through) -> KSampler #30
+        let api = json!({
+            "1": { "class_type": "LoadImage", "inputs": { "image": "a.png" } },
+            "2": { "class_type": "LoadImage", "inputs": { "image": "b.png" } },
+            "25": { "class_type": "ImageScale", "inputs": { "image": ["2", 0], "width": 1024 } },
+            "10": {
+                "class_type": "QwenImageEdit",
+                "inputs": {
+                    "prompt": "edit scene",
+                    "image1": ["1", 0],
+                    "image2": ["25", 0]
+                }
+            },
+            "26": { "class_type": "VAEEncode", "inputs": { "pixels": ["2", 0], "vae": ["99", 0] } },
+            "27": {
+                "class_type": "ReferenceLatent",
+                "inputs": {
+                    "conditioning": ["10", 0],
+                    "latent": ["26", 0]
+                }
+            },
+            "30": { "class_type": "KSampler", "inputs": { "positive": ["27", 0] } }
+        });
+
+        let mut disabled = HashSet::new();
+        disabled.insert("2".to_string());
+
+        let pruned = bypass_nodes_in_api_prompt(&api, &disabled, &oi).unwrap();
+        let obj = pruned.as_object().unwrap();
+
+        // Image #2 and its required-input preprocessors (#25, #26) + bypassed #27 are removed.
+        assert!(obj.contains_key("1"));
+        assert!(!obj.contains_key("2"), "bypassed image node must be removed");
+        assert!(!obj.contains_key("25"), "preprocessor with severed required input must be pruned");
+        assert!(!obj.contains_key("26"), "VAEEncode with severed required pixels must be pruned");
+        assert!(!obj.contains_key("27"), "ReferenceLatent with severed required latent must be bypassed");
+
+        // QwenImageEdit stays intact with image1 preserved and optional image2 omitted.
+        assert_eq!(pruned["10"]["inputs"]["image1"], json!(["1", 0]));
+        assert!(pruned["10"]["inputs"].get("image2").is_none());
+
+        // KSampler is rewired straight to QwenImageEdit (#10) bypassing ReferenceLatent (#27).
+        assert_eq!(pruned["30"]["inputs"]["positive"], json!(["10", 0]));
     }
 }

@@ -70,24 +70,74 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                         .show(ui, |ui| {
                             ui.set_width(card_content_w);
                             ui.set_max_width(card_content_w);
+                            // Row 1: Node title + status badge
                             ui.horizontal(|ui| {
-                                ui.strong(format!("{} (#{})", slot.title, slot.node_id));
-                                if slot.selected_from_comfy_list {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(130, 210, 160),
-                                        "[実行反映]",
-                                    )
-                                    .on_hover_text(
-                                        "このアプリで選択した画像を ComfyUI 実行時に上書き適用します",
-                                    );
-                                }
+                                let title_rt = if slot.bypassed {
+                                    egui::RichText::new(format!("{} (#{})", slot.title, slot.node_id))
+                                        .strong()
+                                        .strikethrough()
+                                        .color(egui::Color32::from_gray(140))
+                                } else {
+                                    egui::RichText::new(format!("{} (#{})", slot.title, slot.node_id))
+                                        .strong()
+                                };
+                                ui.add(egui::Label::new(title_rt).truncate());
+
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.checkbox(&mut slot.include_in_llm, "LLM送信")
+                                        if slot.bypassed {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 180, 80),
+                                                "[バイパス中]",
+                                            )
                                             .on_hover_text(
-                                                "中央ペインの Vision ON 時にこの画像を LLM へ添付します",
+                                                "ComfyUI 実行時にこの画像ノードをバイパスし、後続ノードへ送りません（LLM Vision にも添付されません）",
                                             );
+                                        } else if slot.selected_from_comfy_list {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(130, 210, 160),
+                                                "[実行反映]",
+                                            )
+                                            .on_hover_text(
+                                                "このアプリで選択した画像を ComfyUI 実行時に上書き適用します",
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+
+                            // Row 2: Bypass toggle button + LLM Vision checkbox
+                            ui.horizontal(|ui| {
+                                let bypass_label = if slot.bypassed {
+                                    egui::RichText::new("⏸ バイパス中 (クリックで有効化)")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(255, 200, 100))
+                                } else {
+                                    egui::RichText::new("⏸ バイパス").small()
+                                };
+                                if ui
+                                    .selectable_label(slot.bypassed, bypass_label)
+                                    .on_hover_text(
+                                        "ON にすると ComfyUI のバイパスと同様にこの画像を後続ノードへ送らず実行します（例: 2枚目の画像を使わない場合）",
+                                    )
+                                    .clicked()
+                                {
+                                    slot.bypassed = !slot.bypassed;
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_enabled(
+                                            !slot.bypassed,
+                                            egui::Checkbox::new(&mut slot.include_in_llm, "LLM送信"),
+                                        )
+                                        .on_hover_text(if slot.bypassed {
+                                            "バイパス中のため LLM にも送信されません"
+                                        } else {
+                                            "中央ペインの Vision ON 時にこの画像を LLM へ添付します"
+                                        });
                                     },
                                 );
                             });
@@ -263,6 +313,31 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                             |ui| {
                                                 ui.spinner();
                                             },
+                                        );
+                                    }
+
+                                    // Dim overlay when bypassed so it is unmistakable at a glance
+                                    if slot.bypassed {
+                                        painter.rect_filled(
+                                            box_rect,
+                                            4.0,
+                                            egui::Color32::from_rgba_unmultiplied(18, 18, 24, 175),
+                                        );
+                                        painter.rect_stroke(
+                                            box_rect,
+                                            4.0,
+                                            egui::Stroke::new(
+                                                1.5,
+                                                egui::Color32::from_rgb(230, 165, 65),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        painter.text(
+                                            box_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "バイパス中\n（後続ノードへ未送信）",
+                                            egui::FontId::proportional(13.0),
+                                            egui::Color32::from_rgb(255, 205, 115),
                                         );
                                     }
 

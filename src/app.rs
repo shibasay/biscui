@@ -7,8 +7,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::comfy::client::ComfyClient;
 use crate::comfy::converter::{
-    apply_image_overrides_to_api_prompt, apply_overrides_to_api_prompt, convert_ui_to_api,
-    inspect_workflow, ImageOverride,
+    apply_image_overrides_to_api_prompt, apply_overrides_to_api_prompt, bypass_nodes_in_api_prompt,
+    convert_ui_to_api, inspect_workflow, ImageOverride,
 };
 use crate::comfy::types::{
     ComfyWsEvent, NodeConnectionRef, ObjectInfoMap, OutputMediaRef, WorkflowFileEntry,
@@ -85,6 +85,8 @@ pub struct RefImageSlot {
     pub loading: bool,
     pub error: Option<String>,
     pub include_in_llm: bool,
+    /// When true, bypass this image node on ComfyUI execution (and skip Vision LLM attachment).
+    pub bypassed: bool,
 }
 
 impl RefImageSlot {
@@ -116,6 +118,7 @@ impl RefImageSlot {
             loading: false,
             error: None,
             include_in_llm: true,
+            bypassed: false,
         }
     }
 }
@@ -457,7 +460,7 @@ impl ComfyPromptStudioApp {
     pub fn selected_vision_images(&self) -> Vec<(String, LlmImageAttachment)> {
         self.ref_image_slots
             .iter()
-            .filter(|s| s.include_in_llm)
+            .filter(|s| !s.bypassed && s.include_in_llm)
             .filter_map(|s| {
                 s.raw.as_ref().map(|(mime, bytes)| {
                     (
@@ -1095,9 +1098,15 @@ impl ComfyPromptStudioApp {
         };
 
         // Also inject any reference image selected from ComfyUI's dropdown list in this app
-        // (syncing its resolved `input`/`output` folder type so nodes like LoadImageWithMetadataNode validate).
+        // (syncing its resolved `input`/`output` folder type so nodes like LoadImageWithMetadataNode validate),
+        // and bypass any reference image nodes marked as bypassed by the user.
         let mut image_overrides = BTreeMap::new();
+        let mut bypassed_image_ids = HashSet::new();
         for slot in &self.ref_image_slots {
+            if slot.bypassed {
+                bypassed_image_ids.insert(slot.node_id.clone());
+                continue;
+            }
             if slot.selected_from_comfy_list && !slot.filename.trim().is_empty() {
                 let key = prompt_slot_key(&slot.node_id, &slot.field_name);
                 let ft = if slot.folder_type.is_empty() {
@@ -1119,6 +1128,19 @@ impl ComfyPromptStudioApp {
                 Ok(v) => final_api_prompt = v,
                 Err(e) => {
                     self.set_error(format!("参照画像の上書き反映に失敗: {}", e));
+                    return;
+                }
+            }
+        }
+        if !bypassed_image_ids.is_empty() {
+            match bypass_nodes_in_api_prompt(
+                &final_api_prompt,
+                &bypassed_image_ids,
+                &self.object_info,
+            ) {
+                Ok(v) => final_api_prompt = v,
+                Err(e) => {
+                    self.set_error(format!("参照画像のバイパス処理に失敗: {}", e));
                     return;
                 }
             }
