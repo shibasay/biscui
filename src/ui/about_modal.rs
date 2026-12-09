@@ -6,9 +6,32 @@ pub const APP_SHORT_NAME: &str = "BISCUI";
 pub const APP_SUBTITLE: &str = "Bridge & Ideation Studio for ComfyUI";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/biscui_icon.png");
+
+fn ensure_about_icon_texture<'a>(
+    app: &'a mut ComfyPromptStudioApp,
+    ctx: &egui::Context,
+) -> Option<&'a egui::TextureHandle> {
+    if app.about_icon_texture.is_none() {
+        if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+            let rgba = img.into_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ctx.load_texture(
+                "biscui_about_icon",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            );
+            app.about_icon_texture = Some(tex);
+        }
+    }
+    app.about_icon_texture.as_ref()
+}
+
 pub fn show_about_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
     let mut open = app.about_open;
     let mut close_clicked = false;
+    let icon_tex_id = ensure_about_icon_texture(app, ctx).map(|t| t.id());
 
     egui::Window::new("About BISCUI")
         .open(&mut open)
@@ -20,37 +43,19 @@ pub fn show_about_modal(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
             ui.set_width(440.0);
             ui.add_space(4.0);
 
-            // Header row: icon placeholder + app name & subtitle
+            // Header row: BISCUI app icon + name & subtitle
             ui.horizontal(|ui| {
-                // Reserved 64x64 icon slot (replace with real texture once icon asset is ready).
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(
-                    rect,
-                    egui::CornerRadius::same(12),
-                    egui::Color32::from_rgb(56, 46, 38),
-                );
-                painter.rect_stroke(
-                    rect,
-                    egui::CornerRadius::same(12),
-                    egui::Stroke::new(1.5, egui::Color32::from_rgb(205, 162, 108)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    rect.center() - egui::vec2(0.0, 5.0),
-                    egui::Align2::CENTER_CENTER,
-                    "B",
-                    egui::FontId::proportional(30.0),
-                    egui::Color32::from_rgb(245, 214, 164),
-                );
-                painter.text(
-                    rect.center() + egui::vec2(0.0, 18.0),
-                    egui::Align2::CENTER_CENTER,
-                    "ICON",
-                    egui::FontId::proportional(9.0),
-                    egui::Color32::from_rgb(175, 148, 118),
-                );
+                if let Some(tex_id) = icon_tex_id {
+                    ui.image((tex_id, egui::vec2(64.0, 64.0)));
+                } else {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(12),
+                        egui::Color32::from_rgb(56, 46, 38),
+                    );
+                }
 
                 ui.add_space(10.0);
 

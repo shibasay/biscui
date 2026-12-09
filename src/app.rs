@@ -235,6 +235,7 @@ pub struct ComfyPromptStudioApp {
     // Settings / About modals & status banner
     pub settings_open: bool,
     pub about_open: bool,
+    pub about_icon_texture: Option<egui::TextureHandle>,
     pub settings_draft: AppSettings,
     pub status_banner: Option<(String, bool)>,
     pub initial_refresh_done: bool,
@@ -314,6 +315,7 @@ impl ComfyPromptStudioApp {
             last_output_filename: None,
             settings_open: false,
             about_open: false,
+            about_icon_texture: None,
             status_banner: None,
             initial_refresh_done: false,
         }

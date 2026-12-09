@@ -32,16 +32,33 @@ fn setup_japanese_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/biscui_icon.png");
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("BISCUI - Bridge & Ideation Studio for ComfyUI")
+        .with_inner_size([1480.0, 900.0])
+        .with_min_inner_size([1024.0, 640.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("BISCUI - Bridge & Ideation Studio for ComfyUI")
-            .with_inner_size([1480.0, 900.0])
-            .with_min_inner_size([1024.0, 640.0]),
+        viewport,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
                 eframe::egui_wgpu::WgpuSetupCreateNew {

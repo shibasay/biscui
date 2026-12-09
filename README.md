@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/biscui_icon.png" alt="BISCUI Icon" width="96" height="96" />
+</p>
+
 # BISCUI — Bridge & Ideation Studio for ComfyUI
 
 **BISCUI**（**B**ridge & **I**deation **S**tudio for **ComfyUI**）は、ローカル LLM（Strata / OpenAI 互換 API）とローカル ComfyUI を橋渡しし、**プロンプトのアイデア出し・管理・キュー実行・最新出力プレビュー**を 1 画面で完結させる Windows ネイティブ GUI アプリ（Rust / `eframe` + `egui`）です。
