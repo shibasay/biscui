@@ -64,7 +64,11 @@ pub struct AppSettings {
     pub show_reasoning_content: bool,
     #[serde(default)]
     pub comfy_input_dir_hint: String,
+    #[serde(default)]
     pub comfy_output_dir_hint: String,
+    /// Shared height (px) for left-pane reference image preview frames (`None` = auto default).
+    #[serde(default)]
+    pub ref_preview_height: Option<f32>,
 }
 
 impl Default for AppSettings {
@@ -84,6 +88,7 @@ impl Default for AppSettings {
             show_reasoning_content: false,
             comfy_input_dir_hint: String::new(),
             comfy_output_dir_hint: String::new(),
+            ref_preview_height: None,
         }
     }
 }

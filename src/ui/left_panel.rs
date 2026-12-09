@@ -51,12 +51,20 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 let mut select_list_req: Option<(String, String, String)> = None;
                 let mut pick_file_req: Option<String> = None;
                 let mut zoom_req: Option<String> = None;
+                let mut height_drag_delta: f32 = 0.0;
+                let mut height_commit = false;
+                let mut height_reset = false;
 
                 let slot_count = app.ref_image_slots.len();
-                let preview_box_h: f32 = if slot_count == 1 { 184.0 } else { 132.0 };
+                let default_preview_h: f32 = if slot_count == 1 { 184.0 } else { 132.0 };
+                let preview_box_h: f32 = app
+                    .settings
+                    .ref_preview_height
+                    .unwrap_or(default_preview_h)
+                    .clamp(80.0, 520.0);
                 let card_content_w = (panel_inner_w - 20.0).max(180.0);
 
-                for slot in &mut app.ref_image_slots {
+                for (slot_idx, slot) in app.ref_image_slots.iter_mut().enumerate() {
                     egui::Frame::group(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
@@ -153,7 +161,7 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     (tex.id(), sz, ts * scale)
                                 });
 
-                            let btn_h = 48.0_f32;
+                            let btn_h = 48.0_f32.min((preview_box_h - 8.0).max(24.0));
 
                             ui.allocate_ui_with_layout(
                                 egui::vec2(card_content_w, preview_box_h),
@@ -282,6 +290,43 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                                     }
                                 },
                             );
+
+                            // Vertical resize handle below the preview frame (shared height across cards)
+                            let (handle_rect, handle_resp) = ui.allocate_exact_size(
+                                egui::vec2(card_content_w, 8.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if handle_resp.hovered() || handle_resp.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            }
+                            let grip_color = if handle_resp.dragged() {
+                                egui::Color32::from_rgb(130, 195, 250)
+                            } else if handle_resp.hovered() {
+                                egui::Color32::from_gray(155)
+                            } else {
+                                egui::Color32::from_gray(75)
+                            };
+                            let grip_rect = egui::Rect::from_center_size(
+                                handle_rect.center(),
+                                egui::vec2(44.0, 3.0),
+                            );
+                            ui.painter().rect_filled(grip_rect, 1.5, grip_color);
+                            if handle_resp.dragged() {
+                                // Divide by `(slot_idx + 1)` so the dragged handle stays 1:1 under the cursor
+                                // even when resizing from the 2nd+ card in a shared-height stack.
+                                height_drag_delta +=
+                                    handle_resp.drag_delta().y / (slot_idx + 1) as f32;
+                            }
+                            if handle_resp.drag_stopped() {
+                                height_commit = true;
+                            }
+                            if handle_resp.double_clicked() {
+                                height_reset = true;
+                            }
+                            handle_resp.on_hover_text(format!(
+                                "上下ドラッグでプレビュー高さを調整 (現在 {:.0}px / ダブルクリックで標準に戻す)",
+                                preview_box_h
+                            ));
 
                             // Fixed-height metadata, filter count, and zoom row
                             ui.horizontal(|ui| {
@@ -431,6 +476,20 @@ pub fn show_left_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
                 }
                 if let Some(nid) = zoom_req {
                     app.zoomed_ref_node_id = Some(nid);
+                }
+                if height_reset {
+                    app.settings.ref_preview_height = None;
+                    app.settings_draft.ref_preview_height = None;
+                    let _ = app.db.save_settings(&app.settings);
+                } else {
+                    if height_drag_delta.abs() > 0.01 {
+                        let updated = (preview_box_h + height_drag_delta).clamp(80.0, 520.0);
+                        app.settings.ref_preview_height = Some(updated);
+                        app.settings_draft.ref_preview_height = Some(updated);
+                    }
+                    if height_commit {
+                        let _ = app.db.save_settings(&app.settings);
+                    }
                 }
             }
 
