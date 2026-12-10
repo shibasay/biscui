@@ -3,6 +3,7 @@ use eframe::egui;
 use crate::app::ComfyPromptStudioApp;
 use crate::llm::parser::extract_prompt_blocks;
 use crate::models::{ChatRole, SYSTEM_PROMPT_PRESETS};
+use crate::ui::ime::chat_composer_id;
 
 pub fn show_chat_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     // Header row
@@ -54,7 +55,7 @@ pub fn show_chat_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
         let selected_images: Vec<String> = app
             .ref_image_slots
             .iter()
-            .filter(|s| s.include_in_llm && s.raw.is_some())
+            .filter(|s| !s.bypassed && s.include_in_llm && s.raw.is_some())
             .map(|s| s.filename.clone())
             .collect();
 
@@ -221,11 +222,13 @@ pub fn show_chat_panel(app: &mut ComfyPromptStudioApp, ctx: &egui::Context, ui: 
     let mut trigger_send = false;
     let input_resp = ui.add(
         egui::TextEdit::multiline(&mut app.chat_input)
+            .id(chat_composer_id())
             .hint_text("日本語でプロンプトのアイデア出し・ブラッシュアップ指示を入力 (Ctrl+Enter で送信)...")
             .desired_rows(3)
             .desired_width(f32::INFINITY),
     );
     if input_resp.has_focus()
+        && !app.ime_guard.is_composing()
         && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
     {
         trigger_send = true;

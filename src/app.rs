@@ -235,11 +235,12 @@ pub struct ComfyPromptStudioApp {
     pub result_player: SingleMediaPlayer,
     pub last_output_filename: Option<String>,
 
-    // Settings / About modals & status banner
+    // Settings / About modals, IME guard & status banner
     pub settings_open: bool,
     pub about_open: bool,
     pub about_icon_texture: Option<egui::TextureHandle>,
     pub settings_draft: AppSettings,
+    pub ime_guard: ui::ime::ImeInputGuard,
     pub status_banner: Option<(String, bool)>,
     pub initial_refresh_done: bool,
 }
@@ -319,6 +320,7 @@ impl ComfyPromptStudioApp {
             settings_open: false,
             about_open: false,
             about_icon_texture: None,
+            ime_guard: ui::ime::ImeInputGuard::new(),
             status_banner: None,
             initial_refresh_done: false,
         }
@@ -1767,6 +1769,12 @@ impl ComfyPromptStudioApp {
 }
 
 impl eframe::App for ComfyPromptStudioApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let chat_focused = ctx.memory(|m| m.has_focus(ui::ime::chat_composer_id()));
+        self.ime_guard
+            .filter_raw_input(raw_input, chat_focused, std::time::Instant::now());
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initial_refresh_done {
             self.initial_refresh_done = true;
