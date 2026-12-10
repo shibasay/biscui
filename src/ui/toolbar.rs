@@ -2,10 +2,11 @@ use eframe::egui;
 
 use crate::app::ComfyPromptStudioApp;
 
-pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("top_toolbar")
-        .exact_height(38.0)
-        .show(ctx, |ui| {
+pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    egui::Panel::top("top_toolbar")
+        .exact_size(38.0)
+        .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 // ComfyUI connection indicator
                 let (dot_color, conn_text) = if app.comfy_connected {
@@ -21,7 +22,7 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                     .on_hover_text("ComfyUI への接続とワークフロー一覧・ノード定義を再取得します")
                     .clicked()
                 {
-                    app.refresh_comfy(ctx);
+                    app.refresh_comfy(&ctx);
                 }
 
                 ui.separator();
@@ -76,7 +77,7 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                         }
                     });
                 if let Some(path) = newly_selected {
-                    app.select_workflow(path, ctx);
+                    app.select_workflow(path, &ctx);
                 }
 
                 // Favorite toggle for currently selected workflow
@@ -136,7 +137,7 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                         )
                         .clicked()
                     {
-                        app.free_comfy_memory(ctx);
+                        app.free_comfy_memory(&ctx);
                     }
 
                     let unload_label = format!(
@@ -156,7 +157,7 @@ pub fn show_toolbar(app: &mut ComfyPromptStudioApp, ctx: &egui::Context) {
                         )
                         .clicked()
                     {
-                        app.unload_llm(ctx);
+                        app.unload_llm(&ctx);
                     }
                 });
             });

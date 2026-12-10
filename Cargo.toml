@@ -17,8 +17,8 @@ debug = false
 incremental = true
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
-egui = "0.31"
+eframe = { version = "0.34", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.34"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
@@ -40,7 +40,7 @@ directories = "5"
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_Media_MediaFoundation",

@@ -1,6 +1,5 @@
 pub mod about_modal;
 pub mod chat_panel;
-pub mod ime;
 pub mod left_panel;
 pub mod right_panel;
 pub mod settings_modal;

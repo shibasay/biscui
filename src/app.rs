@@ -235,12 +235,11 @@ pub struct ComfyPromptStudioApp {
     pub result_player: SingleMediaPlayer,
     pub last_output_filename: Option<String>,
 
-    // Settings / About modals, IME guard & status banner
+    // Settings / About modals & status banner
     pub settings_open: bool,
     pub about_open: bool,
     pub about_icon_texture: Option<egui::TextureHandle>,
     pub settings_draft: AppSettings,
-    pub ime_guard: ui::ime::ImeInputGuard,
     pub status_banner: Option<(String, bool)>,
     pub initial_refresh_done: bool,
 }
@@ -320,7 +319,6 @@ impl ComfyPromptStudioApp {
             settings_open: false,
             about_open: false,
             about_icon_texture: None,
-            ime_guard: ui::ime::ImeInputGuard::new(),
             status_banner: None,
             initial_refresh_done: false,
         }
@@ -1769,28 +1767,24 @@ impl ComfyPromptStudioApp {
 }
 
 impl eframe::App for ComfyPromptStudioApp {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let chat_focused = ctx.memory(|m| m.has_focus(ui::ime::chat_composer_id()));
-        self.ime_guard
-            .filter_raw_input(raw_input, chat_focused, std::time::Instant::now());
-    }
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initial_refresh_done {
             self.initial_refresh_done = true;
             self.refresh_preview_cache_stats();
-            self.refresh_comfy(ctx);
+            self.refresh_comfy(&ctx);
         }
 
-        self.drain_events(ctx);
+        self.drain_events(&ctx);
 
         // Top toolbar
-        ui::toolbar::show_toolbar(self, ctx);
+        ui::toolbar::show_toolbar(self, ui);
 
         // Status bar at bottom
-        egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(26.0)
-            .show(ctx, |ui| {
+        egui::Panel::bottom("status_bar")
+            .exact_size(26.0)
+            .show_inside(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some((ref msg, is_err)) = self.status_banner {
                         let color = if is_err {
@@ -1806,26 +1800,26 @@ impl eframe::App for ComfyPromptStudioApp {
             });
 
         // Left Pane: Multiple Reference Images, Target Node Config, Saved Prompts (DB)
-        egui::SidePanel::left("left_workflow_panel")
+        egui::Panel::left("left_workflow_panel")
             .resizable(true)
-            .default_width(340.0)
-            .width_range(260.0..=620.0)
-            .show(ctx, |ui| {
-                ui::left_panel::show_left_panel(self, ctx, ui);
+            .default_size(340.0)
+            .size_range(260.0..=620.0)
+            .show_inside(ui, |ui| {
+                ui::left_panel::show_left_panel(self, &ctx, ui);
             });
 
         // Right Pane: Prompt editors, Seed, ComfyUI Run/Interrupt, Single Result Preview
-        egui::SidePanel::right("right_execution_panel")
+        egui::Panel::right("right_execution_panel")
             .resizable(true)
-            .default_width(470.0)
-            .width_range(340.0..=780.0)
-            .show(ctx, |ui| {
-                ui::right_panel::show_right_panel(self, ctx, ui);
+            .default_size(470.0)
+            .size_range(340.0..=780.0)
+            .show_inside(ui, |ui| {
+                ui::right_panel::show_right_panel(self, &ctx, ui);
             });
 
         // Center Pane: Local LLM (Strata) Multi-turn Chat
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui::chat_panel::show_chat_panel(self, ctx, ui);
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui::chat_panel::show_chat_panel(self, &ctx, ui);
         });
 
         // Optional zoomed preview window for a reference image
@@ -1841,7 +1835,7 @@ impl eframe::App for ComfyPromptStudioApp {
                 .open(&mut open)
                 .resizable(true)
                 .default_size([720.0, 560.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     if let Some(slot) = self
                         .ref_image_slots
                         .iter_mut()
@@ -1851,7 +1845,7 @@ impl eframe::App for ComfyPromptStudioApp {
                             ui.available_width().max(120.0),
                             (ui.available_height() - 28.0).max(120.0),
                         );
-                        if let Some(tex) = slot.player.update_and_texture(ctx) {
+                        if let Some(tex) = slot.player.update_and_texture(&ctx) {
                             ui::draw_fitted_texture(ui, tex, max_sz);
                             let sz = tex.size();
                             ui.weak(format!(
@@ -1868,12 +1862,12 @@ impl eframe::App for ComfyPromptStudioApp {
 
         // Settings modal window
         if self.settings_open {
-            ui::settings_modal::show_settings_modal(self, ctx);
+            ui::settings_modal::show_settings_modal(self, &ctx);
         }
 
         // About modal window
         if self.about_open {
-            ui::about_modal::show_about_modal(self, ctx);
+            ui::about_modal::show_about_modal(self, &ctx);
         }
     }
 }

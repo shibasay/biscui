@@ -57,18 +57,15 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
 
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        setup.power_preference = eframe::wgpu::PowerPreference::from_env()
+            .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
+    }
+
     let options = eframe::NativeOptions {
         viewport,
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
-                eframe::egui_wgpu::WgpuSetupCreateNew {
-                    power_preference: eframe::wgpu::PowerPreference::from_env()
-                        .unwrap_or(eframe::wgpu::PowerPreference::LowPower),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
+        wgpu_options,
         ..Default::default()
     };
 
